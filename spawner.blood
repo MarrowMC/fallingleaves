@@ -71,7 +71,7 @@ pub fn should_spawn_snow(snowy_villager_biome: bool, top_block_is_snow: bool, se
 }
 
 /// Mirrors `ClientLevel.calculateParticleLevel(alwaysShow)` for `Options.particles()` gating
-/// (live `Options.particles()` read awaits `GAP-VIS-01`).
+/// (read live via `Ui.client_option_int_get(CLIENT_OPT_PARTICLES)`).
 @budget(max_heap_allocs: 0)
 pub fn should_emit_for_status(status: ParticleStatus, always_show: bool, mut rng: JavaRandom) -> bool {
     let s: ParticleStatus = status
@@ -85,7 +85,8 @@ pub fn should_emit_for_status(status: ParticleStatus, always_show: bool, mut rng
 }
 
 /// Resolves the live `(r, g, b)` color for a custom `kind` particle spawned from `state_id`
-/// at `(sx, sy, sz)` (matches upstream `FallingLeafParticle.BlockStateFactory`).
+/// at `(sx, sy, sz)` using `BlockAppearance` + `WorldRead.block_tint_at` / blended
+/// `WorldRead.biome_climate_at` (matches upstream `FallingLeafParticle.BlockStateFactory`).
 pub fn resolve_particle_color_live(
     kind: LeafParticleKind,
     state_id: u32,
@@ -99,13 +100,15 @@ pub fn resolve_particle_color_live(
         return (1.0f32, 1.0f32, 1.0f32)
     }
     let app: marrow.BlockAppearance = lookup_block_appearance(mut app_cache, state_id)
-    let bid: u32 = marrow.WorldRead.biome_at(dim, floor_i32(sx), floor_i32(sy), floor_i32(sz))
-    let tint: marrow.BiomeTint = lookup_biome_tint(mut biome_cache, bid)
+    let tint: marrow.BiomeTint = resolve_blended_tint_live(
+        dim, state_id, floor_i32(sx), floor_i32(sy), floor_i32(sz), app, mut biome_cache,
+    )
     resolve_leaf_color(app, tint, is_byg)
 }
 
 /// Spawns `count` custom particles of `kind` from `entry` at `(bx, by, bz)`
-/// (matches upstream `LeafUtil.spawnParticles`). Returns number actually inserted.
+/// (matches upstream `LeafUtil.spawnParticles`, gated by `Options.particles()` `status`).
+/// Returns number actually inserted.
 pub fn spawn_custom_particles_live(
     mut pool: ParticlePool,
     atlas: SpriteAtlas,
@@ -116,6 +119,7 @@ pub fn spawn_custom_particles_live(
     cfg: Config,
     spawners: [LeafSpawnerSpec],
     tags_ready: bool,
+    status: ParticleStatus,
     dim: i32,
     bx: i32, by: i32, bz: i32,
     entry: BlockCacheEntry,
@@ -124,7 +128,7 @@ pub fn spawn_custom_particles_live(
     spawn_inside_block: bool,
     mut rng: JavaRandom,
 ) -> u32 needs { marrow.WorldRead, marrow.Data } {
-    if count <= 0i32 {
+    if count <= 0i32 || status == ParticleStatus.Minimal {
         return 0u32
     }
     let occludes: bool = (entry.flags & BC_OCCLUDES) != 0u16
@@ -132,29 +136,31 @@ pub fn spawn_custom_particles_live(
     let spawned: u32 = 0u32
     let i: i32 = 0i32
     while i < count {
-        let x: f64 = bx.to_f64() + rng.next_double()
-        let z: f64 = bz.to_f64() + rng.next_double()
-        let y: f64 = if spawn_inside_block {
-            by.to_f64() + rng.next_double()
-        } else {
-            by.to_f64() - (if occludes { 0.1f64 } else { 0.0f64 })
-        }
-        let room_ok: bool = if spawn_inside_block {
-            true
-        } else {
-            has_room_for_leaf_live(mut block_cache, kh, cfg, spawners, tags_ready, dim, bx, by, bz, x, y, z)
-        }
-        if room_ok {
-            let (r, g, b): (f32, f32, f32) = resolve_particle_color_live(
-                kind, entry.state_id, is_byg, dim, x, y, z, mut app_cache, mut biome_cache,
-            )
-            let slot: u16 = atlas.pick_sprite(kind, entry.block_hash, cfg.use_vanilla_textures, mut rng)
-            let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(dim, floor_i32(x), floor_i32(y), floor_i32(z))
-            let p: LeafParticle = make_leaf_particle(
-                kind, slot, x, y, z, r, g, b, cfg.get_leaf_size(), cfg.leaf_lifespan, bl, sl, mut rng,
-            )
-            if pool.spawn(p) {
-                spawned += 1u32
+        if should_emit_for_status(status, false, mut rng) {
+            let x: f64 = bx.to_f64() + rng.next_double()
+            let z: f64 = bz.to_f64() + rng.next_double()
+            let y: f64 = if spawn_inside_block {
+                by.to_f64() + rng.next_double()
+            } else {
+                by.to_f64() - (if occludes { 0.1f64 } else { 0.0f64 })
+            }
+            let room_ok: bool = if spawn_inside_block {
+                true
+            } else {
+                has_room_for_leaf_live(mut block_cache, kh, cfg, spawners, tags_ready, dim, bx, by, bz, x, y, z)
+            }
+            if room_ok {
+                let (r, g, b): (f32, f32, f32) = resolve_particle_color_live(
+                    kind, entry.state_id, is_byg, dim, x, y, z, mut app_cache, mut biome_cache,
+                )
+                let slot: u16 = atlas.pick_sprite(kind, entry.block_hash, cfg.use_vanilla_textures, mut rng)
+                let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(dim, floor_i32(x), floor_i32(y), floor_i32(z))
+                let p: LeafParticle = make_leaf_particle(
+                    kind, slot, x, y, z, r, g, b, cfg.get_leaf_size(), cfg.leaf_lifespan, bl, sl, mut rng,
+                )
+                if pool.spawn(p) {
+                    spawned += 1u32
+                }
             }
         }
         i += 1i32
@@ -164,8 +170,8 @@ pub fn spawn_custom_particles_live(
 
 /// Exact upstream `LeafUtil.spawnLeafParticles`.
 /// When `effective_implementation == .Vanilla` on a `FallingParticlesLeavesBlock`,
-/// queues the exact `ParticleUtils.spawnParticleBelow` request (`y = by - 0.05`) for
-/// `GAP-VIS-02` `Gpu.spawn_client_particle` (never faking a custom particle in its place).
+/// queues the exact `ParticleUtils.spawnParticleBelow` request (`y = by - 0.05`) to be
+/// drained via `Gpu.spawn_client_particle` (which honors `Options.particles()` in `ClientLevel`).
 pub fn spawn_leaf_particles_live(
     mut pool: ParticlePool,
     atlas: SpriteAtlas,
@@ -176,6 +182,7 @@ pub fn spawn_leaf_particles_live(
     cfg: Config,
     spawners: [LeafSpawnerSpec],
     tags_ready: bool,
+    status: ParticleStatus,
     dim: i32,
     bx: i32, by: i32, bz: i32,
     entry: BlockCacheEntry,
@@ -189,14 +196,15 @@ pub fn spawn_leaf_particles_live(
     }
     let im: ParticleImplementation = effective_implementation(settings, cfg.always_use_vanilla_particles)
     if im == ParticleImplementation.Vanilla && (entry.flags & BC_IS_FALLING_LEAF_BLK) != 0u16 {
+        if status == ParticleStatus.Minimal {
+            return 0u32
+        }
         let spec: VanillaLeafParticleSpec = vanilla_leaf_particle_spec(kh, entry.block_hash)
         let tint_argb: u32 = if spec.is_tinted {
             if spec.has_fixed_tint {
                 spec.fixed_argb
             } else {
-                let bid: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
-                let bt: marrow.BiomeTint = lookup_biome_tint(mut biome_cache, bid)
-                0xFF00_0000u32 | (bt.foliage_rgb & 0x00FF_FFFFu32)
+                resolve_vanilla_leaf_tint_argb_live(dim, entry.state_id, bx, by, bz, mut biome_cache)
             }
         } else {
             0u32
@@ -216,19 +224,19 @@ pub fn spawn_leaf_particles_live(
             })
             i += 1i32
         }
-        return 0u32
+        return count.to_u32()
     }
 
     let kind: LeafParticleKind = impl_to_particle_kind(im)
     spawn_custom_particles_live(
         mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-        kh, cfg, spawners, tags_ready, dim, bx, by, bz, entry, kind, count, spawn_inside_block, mut rng,
+        kh, cfg, spawners, tags_ready, status, dim, bx, by, bz, entry, kind, count, spawn_inside_block, mut rng,
     )
 }
 
 /// Exact upstream `LeafUtil.spawnSnowParticles`.
-/// `top_block_is_snow` is supplied by the caller (`false` live until `GAP-VIS-06`
-/// `WorldRead.heightmap_y(WORLD_SURFACE)` lands; `VillagerType.SNOW` biome check runs live!).
+/// Checks zoomed `VillagerType.SNOW` biome (when `!isSummer`), else lazily queries
+/// `WorldRead.heightmap_y(HEIGHTMAP_WORLD_SURFACE)` for a snow layer, snow block, or powder snow.
 pub fn spawn_snow_particles_live(
     mut pool: ParticlePool,
     atlas: SpriteAtlas,
@@ -239,8 +247,8 @@ pub fn spawn_snow_particles_live(
     cfg: Config,
     spawners: [LeafSpawnerSpec],
     tags_ready: bool,
+    status: ParticleStatus,
     season: Option<Season>,
-    top_block_is_snow: bool,
     dim: i32,
     bx: i32, by: i32, bz: i32,
     entry: BlockCacheEntry,
@@ -248,17 +256,26 @@ pub fn spawn_snow_particles_live(
     spawn_inside_block: bool,
     mut rng: JavaRandom,
 ) -> u32 needs { marrow.WorldRead, marrow.Data } {
-    if count <= 0i32 {
+    if count <= 0i32 || status == ParticleStatus.Minimal {
         return 0u32
     }
-    let bid: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
-    let snowy_biome: bool = biome_cache.is_snowy(bid)
-    if !should_spawn_snow(snowy_biome, top_block_is_snow, season) {
+    let is_summer: bool = if season is .Some(s) { s == Season.Summer } else { false }
+    let snowy_biome: bool = if is_summer {
+        false
+    } else {
+        is_snowy_biome_live(kh, biome_cache, dim, bx, by, bz)
+    }
+    let top_snow: bool = if snowy_biome {
+        false
+    } else {
+        is_top_block_snow_live(mut block_cache, kh, cfg, spawners, tags_ready, dim, bx, bz)
+    }
+    if !should_spawn_snow(snowy_biome, top_snow, season) {
         return 0u32
     }
     spawn_custom_particles_live(
         mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-        kh, cfg, spawners, tags_ready, dim, bx, by, bz, entry, .FallingSnow, count, spawn_inside_block, mut rng,
+        kh, cfg, spawners, tags_ready, status, dim, bx, by, bz, entry, .FallingSnow, count, spawn_inside_block, mut rng,
     )
 }
 
@@ -274,6 +291,7 @@ pub fn animate_tick_block_live(
     cfg: Config,
     spawners: [LeafSpawnerSpec],
     tags_ready: bool,
+    status: ParticleStatus,
     season: Option<Season>,
     dim: i32,
     px: i32, py: i32, pz: i32,
@@ -295,10 +313,9 @@ pub fn animate_tick_block_live(
     if !is_inside_minimal_spawn_radius(cfg.starting_spawn_radius, px, py, pz, bx, by, bz) {
         let snow_chance: f64 = cfg.snowflake_spawn_chance().to_f64()
         if snow_chance != 0.0f64 && rng.next_double() < snow_chance {
-            // Note: `WORLD_SURFACE` heightmap snow-cap check awaits `GAP-VIS-06`.
             let _sn: u32 = spawn_snow_particles_live(
                 mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-                kh, cfg, spawners, tags_ready, season, false, dim, bx, by, bz, entry, 1i32, false, mut rng,
+                kh, cfg, spawners, tags_ready, status, season, dim, bx, by, bz, entry, 1i32, false, mut rng,
             )
         }
     }
@@ -311,9 +328,16 @@ pub fn animate_tick_block_live(
     let is_dec: bool = (entry.flags & BC_DECAYING) != 0u16
     let chance: f32 = get_modified_spawn_chance(cfg, sv, is_leaf, is_pers, is_dec, season, px, py, pz, bx, by, bz)
     if chance > 0.0f32 && rng.next_float() < chance {
+        // Matches `LeafTickMixin2.skipCheck`: keep vanilla `isFaceFull(below, UP)` for `VANILLA` mode.
+        let im: ParticleImplementation = effective_implementation(sv, cfg.always_use_vanilla_particles)
+        if im == ParticleImplementation.Vanilla && (entry.flags & BC_IS_FALLING_LEAF_BLK) != 0u16 {
+            if is_below_top_face_full_live(mut block_cache, kh, cfg, spawners, tags_ready, dim, bx, by, bz) {
+                return
+            }
+        }
         let _lf: u32 = spawn_leaf_particles_live(
             mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-            kh, cfg, spawners, tags_ready, dim, bx, by, bz, entry, sv, 1i32, false, mut rng,
+            kh, cfg, spawners, tags_ready, status, dim, bx, by, bz, entry, sv, 1i32, false, mut rng,
         )
     }
 }
@@ -330,12 +354,13 @@ pub fn run_animate_tick_live(
     cfg: Config,
     spawners: [LeafSpawnerSpec],
     tags_ready: bool,
+    status: ParticleStatus,
     season: Option<Season>,
     dim: i32,
     px: i32, py: i32, pz: i32,
     mut rng: JavaRandom,
 ) needs { marrow.WorldRead, marrow.Data } {
-    if !cfg.enabled {
+    if !cfg.enabled || status == ParticleStatus.Minimal {
         return
     }
     let i: u32 = 0u32
@@ -345,7 +370,7 @@ pub fn run_animate_tick_live(
         let z1: i32 = pz + rng.next_int(16i32) - rng.next_int(16i32)
         animate_tick_block_live(
             mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-            kh, cfg, spawners, tags_ready, season, dim, px, py, pz, x1, y1, z1, mut rng,
+            kh, cfg, spawners, tags_ready, status, season, dim, px, py, pz, x1, y1, z1, mut rng,
         )
 
         let x2: i32 = px + rng.next_int(32i32) - rng.next_int(32i32)
@@ -353,14 +378,15 @@ pub fn run_animate_tick_live(
         let z2: i32 = pz + rng.next_int(32i32) - rng.next_int(32i32)
         animate_tick_block_live(
             mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-            kh, cfg, spawners, tags_ready, season, dim, px, py, pz, x2, y2, z2, mut rng,
+            kh, cfg, spawners, tags_ready, status, season, dim, px, py, pz, x2, y2, z2, mut rng,
         )
         i += 1u32
     }
 }
 
 /// Exact upstream `Leaves.registerAttackBlockLeaves` handler (`Binomial(3, 0.5)` leaves +
-/// `Binomial(6, 0.5)` snow). Ready to wire to `GAP-FL-01` (`MultiPlayerGameMode.startDestroyBlock`).
+/// `Binomial(6, 0.5)` snow), driven by `WorldRead.client_block_events` (`CLIENT_BLK_EV_ATTACK_START`).
+/// Returns `(matched_leaf_entry, leaves_spawned, snow_spawned)`.
 pub fn handle_leaf_block_hit_live(
     mut pool: ParticlePool,
     atlas: SpriteAtlas,
@@ -371,26 +397,26 @@ pub fn handle_leaf_block_hit_live(
     cfg: Config,
     spawners: [LeafSpawnerSpec],
     tags_ready: bool,
+    status: ParticleStatus,
     season: Option<Season>,
-    top_block_is_snow: bool,
     dim: i32,
     bx: i32, by: i32, bz: i32,
     state_id: u32,
     mut rng: JavaRandom,
-) -> (u32, u32) needs { marrow.WorldRead, marrow.Data } {
+) -> (bool, u32, u32) needs { marrow.WorldRead, marrow.Data } {
     if !cfg.enabled || !cfg.leaves_on_block_hit || state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
-        return (0u32, 0u32)
+        return (false, 0u32, 0u32)
     }
     let entry: BlockCacheEntry = classify_block_state(mut block_cache, kh, cfg, spawners, tags_ready, state_id)
     if entry.settings_idx == NO_SETTINGS_IDX || entry.settings_idx.to_u64() >= cfg.leaf_settings.len() {
-        return (0u32, 0u32)
+        return (false, 0u32, 0u32)
     }
     let sv: LeafSettingsValue = cfg.leaf_settings[entry.settings_idx.to_u64()].value()
     let leaves_n: u32 = if sv.spawn_breaking_leaves {
         let count: i32 = binomial_half(mut rng, 3i32)
         spawn_leaf_particles_live(
             mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-            kh, cfg, spawners, tags_ready, dim, bx, by, bz, entry, sv, count, false, mut rng,
+            kh, cfg, spawners, tags_ready, status, dim, bx, by, bz, entry, sv, count, false, mut rng,
         )
     } else {
         0u32
@@ -399,18 +425,19 @@ pub fn handle_leaf_block_hit_live(
         let sc: i32 = binomial_half(mut rng, 6i32)
         spawn_snow_particles_live(
             mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-            kh, cfg, spawners, tags_ready, season, top_block_is_snow, dim, bx, by, bz, entry, sc, false, mut rng,
+            kh, cfg, spawners, tags_ready, status, season, dim, bx, by, bz, entry, sc, false, mut rng,
         )
     } else {
         0u32
     }
-    (leaves_n, snow_n)
+    (true, leaves_n, snow_n)
 }
 
 /// Exact upstream `LeafTickMixin.addDecayingLeafParticles` handler (`Binomial(maxDecayLeaves, 0.5)`
-/// leaves + `Binomial(2 * maxDecayLeaves, 0.5)` snow, `spawn_inside_block = true`).
-/// Uses the passed `old_state_id` so tinting succeeds even after the block turns to air.
-/// Ready to wire to `GAP-FL-02`.
+/// leaves + `Binomial(2 * maxDecayLeaves, 0.5)` snow, `spawn_inside_block = true`),
+/// driven by `WorldRead.client_block_events` (`CLIENT_BLK_EV_LEAF_DECAY`).
+/// Uses the pre-removal `old_state_id` so tinting succeeds even after the block turns to air.
+/// Returns `(matched_leaf, leaves_spawned, snow_spawned)`.
 pub fn handle_leaf_decay_live(
     mut pool: ParticlePool,
     atlas: SpriteAtlas,
@@ -421,19 +448,19 @@ pub fn handle_leaf_decay_live(
     cfg: Config,
     spawners: [LeafSpawnerSpec],
     tags_ready: bool,
+    status: ParticleStatus,
     season: Option<Season>,
-    top_block_is_snow: bool,
     dim: i32,
     bx: i32, by: i32, bz: i32,
     old_state_id: u32,
     mut rng: JavaRandom,
-) -> (u32, u32) needs { marrow.WorldRead, marrow.Data } {
+) -> (bool, u32, u32) needs { marrow.WorldRead, marrow.Data } {
     if !cfg.enabled || cfg.max_decay_leaves <= 0i32 || old_state_id == 0u32 || old_state_id == marrow.BLOCK_UNLOADED {
-        return (0u32, 0u32)
+        return (false, 0u32, 0u32)
     }
     let entry: BlockCacheEntry = classify_block_state(mut block_cache, kh, cfg, spawners, tags_ready, old_state_id)
     if (entry.flags & BC_IS_LEAF) == 0u16 {
-        return (0u32, 0u32)
+        return (false, 0u32, 0u32)
     }
     let leaves_n: u32 = if entry.settings_idx != NO_SETTINGS_IDX && entry.settings_idx.to_u64() < cfg.leaf_settings.len() {
         let sv: LeafSettingsValue = cfg.leaf_settings[entry.settings_idx.to_u64()].value()
@@ -441,7 +468,7 @@ pub fn handle_leaf_decay_live(
             let count: i32 = binomial_half(mut rng, cfg.max_decay_leaves)
             spawn_leaf_particles_live(
                 mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-                kh, cfg, spawners, tags_ready, dim, bx, by, bz, entry, sv, count, true, mut rng,
+                kh, cfg, spawners, tags_ready, status, dim, bx, by, bz, entry, sv, count, true, mut rng,
             )
         } else {
             0u32
@@ -452,7 +479,7 @@ pub fn handle_leaf_decay_live(
     let sc: i32 = binomial_half(mut rng, cfg.max_decay_leaves * 2i32)
     let snow_n: u32 = spawn_snow_particles_live(
         mut pool, atlas, mut block_cache, mut app_cache, mut biome_cache,
-        kh, cfg, spawners, tags_ready, season, top_block_is_snow, dim, bx, by, bz, entry, sc, true, mut rng,
+        kh, cfg, spawners, tags_ready, status, season, dim, bx, by, bz, entry, sc, true, mut rng,
     )
-    (leaves_n, snow_n)
+    (true, leaves_n, snow_n)
 }

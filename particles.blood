@@ -13,8 +13,8 @@ namespace fallingleaves
 //     size `leafSize`, maxRotateSpeed `+- (0.1..2.5) * TAU / 20`, tinted `(r, g, b)`.
 //   - 50% chance to multiply `quadSize` by `1.5f`; `maxRotateTime = (3 + rand(5)) * 20`.
 //   - `FADE_DURATION = 16` ticks (`age >= lifetime + 1 - 16` -> `alpha -= 1/16`).
-//   - Lava contact (`lavaY >= y`): removes leaf and records a `minecraft:lava` pop
-//     (live `ClientLevel.addParticle` dispatch awaits `GAP-VIS-02`).
+//   - Lava contact (`lavaY >= y`): removes leaf and emits a `minecraft:lava` pop
+//     via `Gpu.spawn_client_particle`.
 //   - Rain weight: `yd -= 0.04 * (gravity + (isRaining && seesSky ? 0.04 : 0))`.
 //   - Water contact (`waterY >= y - 0.1`): first-hit snap if `|waterY - y| < 0.2`,
 //     damping `(0.5, 0.1, 0.5)`, `rotateTime = 0`; subsequent buoyancy
@@ -42,8 +42,8 @@ pub const WATER_FRICTION: f64 = 0.075f64
 pub const RENDER_MAX_DIST_SQ: f64 = 9216.0f64
 /// Tiny render-only Y offset for grounded particles to prevent coplanar Z-fighting at `pitch = 90`.
 pub const GROUND_RENDER_LIFT: f64 = 0.004f64
-/// Small ring cap for pending vanilla client-particle emissions (for tests & `GAP-VIS-02` drain).
-pub const MAX_PENDING_VANILLA: u64 = 64u64
+/// Bounded per-tick buffer cap for vanilla client-particle emissions drained via `Gpu.spawn_client_particle`.
+pub const MAX_PENDING_VANILLA: u64 = 256u64
 
 /// One active `FallingLeafParticle` slot (packed `Copy` record in `ParticlePool`).
 @derive(Copy, Eq)
@@ -376,7 +376,7 @@ pub struct SortEntry {
     pub dist_sq: f32
 }
 
-/// Queued vanilla particle request awaiting `GAP-VIS-02` `Gpu.spawn_client_particle`.
+/// Queued vanilla particle request drained each tick via `Gpu.spawn_client_particle`.
 @derive(Copy, Eq)
 pub struct PendingVanillaParticle {
     /// `xxh64("minecraft:<id>", 0)`.
@@ -417,10 +417,14 @@ pub struct ParticlePool {
     pub spawned_snow: u64
     /// Total spawns dropped because the pool was full (`MAX_PARTICLES`).
     pub total_dropped: u64
-    /// Total leaves removed by touching lava (awaiting `GAP-VIS-02` for `minecraft:lava` pop).
+    /// Total leaves removed by touching lava.
     pub total_lava_burned: u64
-    /// Total `VANILLA` leaf spawns requested (awaiting `GAP-VIS-02` + `GAP-VIS-05`).
+    /// Total `minecraft:lava` pop particles accepted by `Gpu.spawn_client_particle`.
+    pub total_lava_emitted: u64
+    /// Total `VANILLA` leaf spawns requested.
     pub total_vanilla_requested: u64
+    /// Total `VANILLA` leaf particles accepted by `Gpu.spawn_client_particle`.
+    pub total_vanilla_emitted: u64
     /// Bounded buffer of pending vanilla particle requests (cleared each tick).
     pub pending_vanilla: Vec<PendingVanillaParticle>
     /// Active count in `pending_vanilla`.
@@ -457,7 +461,9 @@ pub fn ParticlePool.new() -> ParticlePool {
         spawned_snow: 0u64
         total_dropped: 0u64
         total_lava_burned: 0u64
+        total_lava_emitted: 0u64
         total_vanilla_requested: 0u64
+        total_vanilla_emitted: 0u64
         pending_vanilla: Vec.filled<PendingVanillaParticle>(MAX_PENDING_VANILLA, empty_pv)
         pending_vanilla_count: 0u64
     }
@@ -503,13 +509,46 @@ pub fn ParticlePool.spawn(mut pool: ParticlePool, p: LeafParticle) -> bool {
     true
 }
 
-/// Records a pending vanilla client-particle request (for `GAP-VIS-02` drain and tests).
+/// Records a pending vanilla client-particle request for `drain_pending_vanilla`.
 @budget(max_heap_allocs: 0)
 pub fn ParticlePool.queue_vanilla(mut pool: ParticlePool, req: PendingVanillaParticle) {
     if pool.pending_vanilla_count < MAX_PENDING_VANILLA {
         pool.pending_vanilla[pool.pending_vanilla_count] = req
         pool.pending_vanilla_count += 1u64
     }
+}
+
+/// Drains queued vanilla client-particle requests (`minecraft:lava` pops and
+/// `ParticleImplementation.Vanilla` leaves) through `marrow.Gpu.spawn_client_particle`
+/// (client-only `.Render`, bypasses our `set_particle_filter` rule via re-entry guard).
+pub fn ParticlePool.drain_pending_vanilla(mut pool: ParticlePool, lava_hash: u64) -> u32 needs { marrow.Gpu } {
+    let n: u64 = pool.pending_vanilla_count
+    if n == 0u64 {
+        return 0u32
+    }
+    let zero: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let emitted: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let req: PendingVanillaParticle = pool.pending_vanilla[i]
+        let pos: marrow.Vec3d = marrow.Vec3d { x: req.x, y: req.y, z: req.z }
+        let (extra, flags): (u64, u32) = if req.is_tinted {
+            (marrow.argb_to_rgba(req.tint_argb).to_u64(), marrow.PARTICLE_FLAG_TINT)
+        } else {
+            (0u64, 0u32)
+        }
+        if marrow.Gpu.spawn_client_particle(req.particle_hash, pos, zero, extra, flags) {
+            emitted += 1u32
+            if req.particle_hash == lava_hash {
+                pool.total_lava_emitted += 1u64
+            } else {
+                pool.total_vanilla_emitted += 1u64
+            }
+        }
+        i += 1u64
+    }
+    pool.pending_vanilla_count = 0u64
+    emitted
 }
 
 /// Steps all active particles against a flat/synthetic environment (zero-alloc unit-test helper).

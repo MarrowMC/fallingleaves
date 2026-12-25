@@ -56,7 +56,7 @@ Mod {
                             name: "option"
                             kind: .Word
                             executable: true
-                            suggestions: ["enabled", "wind", "vanilla", "vanillaTextures", "playerPlaced", "blockHit", "debug"]
+                            suggestions: ["enabled", "wind", "vanilla", "vanillaTextures", "playerPlaced", "blockHit", "registerParticles", "debug"]
                         }
                     ]
                 },

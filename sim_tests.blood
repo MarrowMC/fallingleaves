@@ -199,15 +199,17 @@ priv fn verify_sim_live_state(
 
     // Block-hit and decay handlers spawn tinted leaves (using `old_state_id`!) + snow in snowy_plains.
     let rng: JavaRandom = JavaRandom.from_seed(12345u64)
-    let (dl, ds): (u32, u32) = handle_leaf_decay_live(
+    let (dm, dl, ds): (bool, u32, u32) = handle_leaf_decay_live(
         mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
-        kh, st.config, st.spawners.view_of(), true, .None, false, 0i32, 0i32, 68i32, 0i32, oak_dec, mut rng,
+        kh, st.config, st.spawners.view_of(), true, .All, .None, 0i32, 0i32, 68i32, 0i32, oak_dec, mut rng,
     )
+    assert dm
     assert dl > 0u32 && ds > 0u32
-    let (hl, _hs): (u32, u32) = handle_leaf_block_hit_live(
+    let (hm, hl, _hs): (bool, u32, u32) = handle_leaf_block_hit_live(
         mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
-        kh, st.config, st.spawners.view_of(), true, .None, false, 0i32, 0i32, 68i32, 0i32, oak_nat, mut rng,
+        kh, st.config, st.spawners.view_of(), true, .All, .None, 0i32, 0i32, 68i32, 0i32, oak_nat, mut rng,
     )
+    assert hm
     assert hl <= 3u32
 
     // `VANILLA` cherry queues a pending `minecraft:cherry_leaves` request at `y = by - 0.05`.
@@ -215,7 +217,7 @@ priv fn verify_sim_live_state(
     let csv: LeafSettingsValue = st.config.leaf_settings[ec.settings_idx.to_u64()].value()
     let _cn: u32 = spawn_leaf_particles_live(
         mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
-        kh, st.config, st.spawners.view_of(), true, 0i32, 0i32, 68i32, 0i32, ec, csv, 1i32, false, mut rng,
+        kh, st.config, st.spawners.view_of(), true, .All, 0i32, 0i32, 68i32, 0i32, ec, csv, 1i32, false, mut rng,
     )
     assert st.pool.total_vanilla_requested == 1u64
     assert st.pool.pending_vanilla[0u64].particle_hash == kh.part_cherry_leaves
@@ -308,6 +310,7 @@ test "sim_dynamic_atlas_appearance_spawning_hit_decay_and_cleanup" {
         if try_claim_state() is .Some(lease) {
             let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
             assert sl[0u64].pool.total_lava_burned == 1u64
+            assert sl[0u64].pool.total_lava_emitted == 1u64
             release_state(move lease)
         }
 
@@ -419,6 +422,221 @@ test "sim_windless_custom_dim_flowing_water_and_slab_free_space" {
             assert is_windless_dim_hash(sl[0u64].windless_hashes.view_of(), sl[0u64].active_dim_hash)
             release_state(move lease)
         }
+        on_shutdown()
+    }
+}
+
+test "sim_pillar_j_filter_pause_minimal_climate_heightmap_events_and_spawn" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals()))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    })
+
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let no_box: [f32; 0] = []
+    let oak_id: u32 = 50u32
+    let birch_id: u32 = 51u32
+    let snow_layer: u32 = 52u32
+    let mod_snow: u32 = 53u32
+    let azalea_id: u32 = 54u32
+    let stone_id: u32 = 55u32
+    marrow.sim_register_block_state(sim, oak_id, "minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.2f32, full_box)
+    marrow.sim_register_block_state(sim, birch_id, "minecraft:birch_leaves[distance=1,persistent=false,waterlogged=false]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.2f32, full_box)
+    marrow.sim_register_block_state(sim, snow_layer, "minecraft:snow[layers=1]", true, marrow.BLOCK_KNOWN, 0.1f32, no_box)
+    marrow.sim_register_block_state(sim, mod_snow, "seasons:seasonal_snow[layers=1]", true, marrow.BLOCK_KNOWN, 0.1f32, no_box)
+    marrow.sim_set_block_class_name(sim, mod_snow, "io.example.SeasonalSnowLayerBlock")
+    marrow.sim_register_block_state(sim, azalea_id, "minecraft:azalea_leaves[distance=1,persistent=false,waterlogged=false]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.2f32, full_box)
+    marrow.sim_register_block_state(sim, stone_id, "minecraft:stone", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 1.5f32, full_box)
+
+    // Non-snowy plains biome everywhere; snow cap sits at y=70 (WORLD_SURFACE = 71) over (2, 68, 2).
+    let reg_biomes: [str; 1] = ["minecraft:plains"]
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full(REG_BIOME), reg_biomes)
+    let plains_cl: marrow.BiomeClimate = marrow.BiomeClimate {
+        precipitation: marrow.PRECIP_RAIN,
+        flags: marrow.CLIMATE_FLAG_WARM_ENOUGH_TO_RAIN | marrow.CLIMATE_FLAG_HAS_PRECIPITATION | marrow.CLIMATE_FLAG_CAN_HAVE_WEATHER | marrow.CLIMATE_FLAG_BLENDED_TINTS,
+        base_temp: 0.8f32,
+        sea_level: 63i32,
+        water_rgb: 0x003F_76E4u32,
+        foliage_rgb: 0x0030_CC50u32,
+        grass_rgb: 0x0091_BD59u32,
+        dry_foliage_rgb: 0x00A3_7546u32,
+        biome_hash: prim.id_hash_full("minecraft:plains"),
+    }
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 64i32, 0i32, plains_cl)
+    marrow.sim_set_biome_climate(sim, 0i32, 2i32, 68i32, 2i32, plains_cl)
+    marrow.sim_set_heightmap_y(sim, 0i32, marrow.HEIGHTMAP_WORLD_SURFACE, 2i32, 2i32, 71i32)
+    marrow.sim_set_heightmap_y(sim, 0i32, marrow.HEIGHTMAP_WORLD_SURFACE, 5i32, 2i32, 71i32)
+
+    // Explicit `block_tint_at` for oak (blended) and birch (constant `0xFF80A755`) even after removal.
+    let oak_app: marrow.BlockAppearance = marrow.block_appearance_empty()
+    oak_app.face_tint_rgba[0u64] = 0xFFFF_FFFFu32
+    oak_app.face_tint_kind[0u64] = marrow.TINT_FOLIAGE
+    marrow.sim_set_block_appearance(sim, oak_id, oak_app)
+    marrow.sim_set_block_tint(sim, 0i32, oak_id, 2i32, 68i32, 2i32, 0u8, 0xFF22_AA44u32)
+    marrow.sim_set_block_tint(sim, 0i32, birch_id, 3i32, 68i32, 3i32, 0u8, 0xFF80_A755u32)
+    marrow.sim_set_appearance_epoch(sim, 1u64)
+
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 2i32, 70i32, 2i32, snow_layer)
+        marrow.WorldWrite.set_block(0i32, 5i32, 70i32, 2i32, mod_snow)
+        marrow.WorldWrite.set_block(0i32, 6i32, 67i32, 2i32, stone_id)
+        on_init()
+        on_client_tick()
+
+        // 1. Verify snow-cap check via `heightmap_y` (vanilla + modded SnowLayerBlock) and `is_below_top_face_full_live`.
+        let kh: KnownHashes = KnownHashes.new()
+        let cache: BlockStateCache = BlockStateCache.new()
+        let cfg: Config = Config.defaults()
+        let sp: Vec<LeafSpawnerSpec> = Vec.new<LeafSpawnerSpec>()
+        assert is_top_block_snow_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 2i32, 2i32)
+        assert is_top_block_snow_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 5i32, 2i32)
+        assert !is_top_block_snow_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 9i32, 9i32)
+        assert is_below_top_face_full_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 6i32, 68i32, 2i32)
+        assert !is_below_top_face_full_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 2i32, 68i32, 2i32)
+    }
+
+    // 2. Verify 6-hash `PARTICLE_FILTER_SUPPRESS` with `SCOPE_ANIMATE_TICK` is installed.
+    let flt_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        if s.client_vfx.filters.get_view(0u32) is .Some(f) {
+            f.mode == marrow.PARTICLE_FILTER_SUPPRESS
+                && f.scope_flags == marrow.PARTICLE_FILTER_SCOPE_ANIMATE_TICK
+                && f.hashes.len() == 6u64
+        } else {
+            false
+        }
+    })
+    assert flt_ok
+
+    // 3. Push `CLIENT_BLK_EV_LEAF_DECAY` (oak under snow cap -> tinted oak + snow!),
+    //    `CLIENT_BLK_EV_ATTACK_START` (azalea -> VANILLA tinted_leaves with 0xFF70922D!),
+    //    `CLIENT_BLK_EV_DESTROY_LOCAL` (ignored), and wrong-dim event (ignored).
+    let _s1: u64 = marrow.sim_push_client_block_event(sim, marrow.ClientBlockEvent {
+        seq: 0u64, dim: 0i32, x: 2i32, y: 68i32, z: 2i32,
+        state_id: oak_id, kind: marrow.CLIENT_BLK_EV_LEAF_DECAY, face: 255u8, flags: 0u16,
+    })
+    let _s2: u64 = marrow.sim_push_client_block_event(sim, marrow.ClientBlockEvent {
+        seq: 0u64, dim: 0i32, x: 2i32, y: 68i32, z: 2i32,
+        state_id: azalea_id, kind: marrow.CLIENT_BLK_EV_LEAF_DECAY, face: 255u8, flags: 0u16,
+    })
+    let _s3: u64 = marrow.sim_push_client_block_event(sim, marrow.ClientBlockEvent {
+        seq: 0u64, dim: 0i32, x: 2i32, y: 68i32, z: 2i32,
+        state_id: oak_id, kind: marrow.CLIENT_BLK_EV_ATTACK_START, face: 1u8, flags: marrow.CLIENT_BLK_FLAG_CREATIVE,
+    })
+    let _s4: u64 = marrow.sim_push_client_block_event(sim, marrow.ClientBlockEvent {
+        seq: 0u64, dim: 0i32, x: 2i32, y: 68i32, z: 2i32,
+        state_id: oak_id, kind: marrow.CLIENT_BLK_EV_DESTROY_LOCAL, face: 255u8, flags: 0u16,
+    })
+    let _s5: u64 = marrow.sim_push_client_block_event(sim, marrow.ClientBlockEvent {
+        seq: 0u64, dim: 1i32, x: 2i32, y: 68i32, z: 2i32,
+        state_id: oak_id, kind: marrow.CLIENT_BLK_EV_LEAF_DECAY, face: 255u8, flags: 0u16,
+    })
+
+    // 4. While paused, simulation and event polling are frozen!
+    marrow.sim_set_paused(sim, true)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].is_paused
+            assert sl[0u64].paused_ticks == 2u64
+            assert sl[0u64].total_decay_events == 0u64
+            assert sl[0u64].total_hit_events == 0u64
+            release_state(move lease)
+        }
+    }
+
+    // 5. Unpause -> events drain, oak gets exact `block_tint_at` 0x22AA44, snow spawns from snow cap,
+    //    and azalea emits `minecraft:tinted_leaves` with `PARTICLE_FLAG_TINT` (`argb_to_rgba(0xFF70922D)`).
+    marrow.sim_set_paused(sim, false)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].is_paused
+            assert sl[0u64].total_decay_events == 2u64
+            assert sl[0u64].total_hit_events == 1u64
+            assert sl[0u64].pool.spawned_snow > 0u64
+            assert sl[0u64].pool.spawned_regular > 0u64
+            assert sl[0u64].pool.total_vanilla_emitted == sl[0u64].pool.total_vanilla_requested
+            // Verify birch `resolve_vanilla_leaf_tint_argb_live` returns exact constant 0xFF80A755.
+            let bt: u32 = resolve_vanilla_leaf_tint_argb_live(0i32, birch_id, 3i32, 68i32, 3i32, mut sl[0u64].biome_cache)
+            assert bt == 0xFF80_A755u32
+            // Verify at least one oak leaf received `0x22AA44` (green > blue > red).
+            let saw_tinted: bool = false
+            let k: u64 = 0u64
+            while k < sl[0u64].pool.count {
+                let p: LeafParticle = sl[0u64].pool.slots[k]
+                if p.kind == LeafParticleKind.FallingLeaf && p.g > p.b && p.b > p.r {
+                    saw_tinted = true
+                }
+                k += 1u64
+            }
+            assert saw_tinted
+            release_state(move lease)
+        }
+    }
+
+    let spawned: Vec<marrow.SimClientParticle> = marrow.sim_spawned_client_particles(sim)
+    let want_rgba: u64 = marrow.argb_to_rgba(AZALEA_LEAF_TINT_ARGB).to_u64()
+    let saw_az: bool = false
+    let si: u64 = 0u64
+    while si < spawned.len() {
+        if spawned[si].particle_hash == prim.id_hash_full(TINTED_LEAVES_PARTICLE_ID)
+            && spawned[si].flags == marrow.PARTICLE_FLAG_TINT
+            && spawned[si].extra == want_rgba
+        {
+            saw_az = true
+        }
+        si += 1u64
+    }
+    assert saw_az
+
+    // 6. `Options.particles() == MINIMAL` suppresses new spawns on decay/hit/animateTick.
+    marrow.sim_set_client_opt_particles(sim, marrow.PARTICLE_STATUS_MINIMAL)
+    let _s6: u64 = marrow.sim_push_client_block_event(sim, marrow.ClientBlockEvent {
+        seq: 0u64, dim: 0i32, x: 2i32, y: 68i32, z: 2i32,
+        state_id: oak_id, kind: marrow.CLIENT_BLK_EV_LEAF_DECAY, face: 255u8, flags: 0u16,
+    })
+    provide { marrow.SimHost(sim) } {
+        let before: u64 = if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let v: u64 = sl[0u64].pool.total_spawned
+            release_state(move lease)
+            v
+        } else { 0u64 }
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].particle_status == ParticleStatus.Minimal
+            assert sl[0u64].pool.total_spawned == before
+            release_state(move lease)
+        }
+    }
+
+    // 7. Disabling the mod clears the vanilla particle filter; toggling debug works cleanly.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/fallingleaves toggle enabled"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        on_client_tick()
+    }
+    let flt_cleared: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.client_vfx.filters.get_view(0u32).is_none()
+    })
+    assert flt_cleared
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/fallingleaves toggle debug"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        on_client_tick()
         on_shutdown()
     }
 }
