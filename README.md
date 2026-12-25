@@ -6,24 +6,37 @@ Unofficial [Marrow](https://marrowmc.com) port of [Fourmisain/fallingleaves](htt
 
 ![Falling Leaves on standalone Minecraft 26.4.1](docs/cover.webp)
 
-## Status
+## Overview
 
-**In progress (`BLOCKED_ON_CORE`, no `v0.0.1` release tagged yet).**
+Falling Leaves is a pure client-side (`side: .Client`, zero `CAP_WORLD_WRITE`) mod that works in singleplayer and on unmodified vanilla multiplayer servers. It replaces vanilla ambient falling-leaf particles with configurable, wind-driven leaves, conifer needles, cherry petals, and snowflakes across all 14 Minecraft `26.4.1` leaf blocks (including red, orange, and yellow poplar), modded `#minecraft:leaves`, and custom `leafSpawners`.
 
-The pure client-side (`side: .Client`, zero `CAP_WORLD_WRITE`) working slice builds, passes `12/12` unit and `SimHost` tests (including `@budget(max_heap_allocs: 0)` hot paths), passes `marrow check --sandbox` on the packed `.marrow`, and passes live headless Minecraft `26.4.1` E2E at both `1280x720` (`262/262`, with save/quit/relaunch) and `3440x1440` (`134/134`).
+- **Requires:** Minecraft `26.4.1` and Marrow `v0.3.8+` (`SDK_SCHEMA_HASH = 0xEFD215AE648041DD`).
+- **Parity:** `56 / 56` rows complete against upstream `2.0.9` (`7b629fd58248ba64f52a75be9302de836036fe6d`). See [`PARITY.md`](PARITY.md).
 
-See [`PARITY.md`](PARITY.md) for the full 56-row checklist (`45` done, `11` awaiting Marrow core primitives: `GAP-VIS-01`, `GAP-VIS-02`, `GAP-VIS-05`, `GAP-VIS-06`, and `GAP-FL-01..04`).
+## Features
 
-## Features Implemented
-
-- **All 4 particle types:** `fallingleaves:falling_leaf`, `falling_leaf_conifer`, `falling_cherry`, and `falling_snow` (registered in `TBL_PARTICLE` and rendered through a zero-allocation 2,048-slot `Gpu.vfx_draw` pool with world-light modulation and back-to-front sorting).
-- **Dynamic `ResourceManager` sprite atlas:** Loads the 9 MIT 5x5 sprites, resource-pack overrides, custom per-block sets (`assets/fallingleaves/particles/block/<ns>/<path>.json`), and vanilla `cherry_leaves` / `tinted_leaves` PNGs directly from the running client at runtime. Zero Mojang textures are bundled.
-- **Real block-texture and biome coloring:** Uses `WorldRead.block_appearance` and `WorldRead.biome_tints` across all 14 Minecraft `26.4.1` leaf blocks (including red, orange, and yellow poplar), modded `#minecraft:leaves`, and custom `leafSpawners`.
-- **Exact `Wind` and `FallingLeafParticle` physics:** `CALM` / `WINDY` / `STORMY` triangular distributions, `SmoothNoise` speed and direction channels, rain/thunder transitions, `windlessDimensions`, rain weight, spin ramp, 16-tick fade-out, `0.2x0.2x0.2` swept AABB collision with `stuckInGround`, water buoyancy and flowing-water push, and lava removal.
-- **Full v2 config and migration:** All 22 `FallingLeavesConfig` fields persisted in `config/fallingleaves.bcfg` (serializing only non-default `leafSettings`), plus fail-closed `v0 -> v1 -> v2` JSON migration and empty-config fallback.
-- **Native 3-tab config screen:** `General`, `Leaf Block Settings` (search, localized sort, `*` modified marker, mod-name tooltip, expandable per-block editor), and `Experimental` (including `leafSpawners` with blockstate properties). Supports Mod Menu via `has_config_screen: true` and `SCREEN_EVENT_OPEN_CONFIG`.
-- **Brigadier client command:** `/fallingleaves [config|reload|reset|status|colors|toggle|set|leaf|spawner]`.
+- **Four particle types and `/particle` support:** `fallingleaves:falling_leaf`, `falling_leaf_conifer`, `falling_cherry`, and `falling_snow`, registered as `BlockParticleOption` types (e.g. `/particle fallingleaves:falling_leaf{block_state:"minecraft:oak_leaves"}`) with random sprites, translucent blending, block tinting, and `registerParticles = false` opt-out for LAN compatibility.
+- **Vanilla leaf replacement and `VANILLA` mode:** Suppresses vanilla `FallingParticlesLeavesBlock` emissions strictly during `animateTick` (so `/particle` commands still work) and emits `ParticleImplementation.Vanilla` / `alwaysUseVanillaParticles` particles at your configured spawn rates, including tinted `minecraft:tinted_leaves`.
+- **Dynamic resource-pack sprite atlas:** Reads the 9 MIT 5x5 sprites, resource-pack overrides, custom per-block sets (`assets/fallingleaves/particles/block/<ns>/<path>.json`), and vanilla `cherry_leaves` / `tinted_leaves` PNGs directly from the running client, reloading live on `F3+T`. Zero Mojang textures are bundled.
+- **Blended biome and block-texture coloring:** Combines `WorldRead.block_appearance`, `WorldRead.block_tint_at`, and blended `WorldRead.biome_climate_at` so oak, jungle, acacia, dark oak, and mangrove leaves blend naturally across biomes while spruce, birch, cherry, pale oak, azalea, and poplar keep their true colors.
+- **Wind, weather, and leaf physics:** `CALM` / `WINDY` / `STORMY` triangular distributions, `SmoothNoise` speed and direction channels, `windlessDimensions`, rain weight, spin ramp, 16-tick fade-out, `0.2x0.2x0.2` swept AABB collision with `stuckInGround`, water buoyancy and flowing-water push, and `minecraft:lava` pops when leaves burn in lava.
+- **Block-hit, decay, and snow-cap bursts:** Punching a leaf block drops `0..3` leaves (and `0..6` snow). Decaying leaves burst into `0..maxDecayLeaves` tinted leaves (and `0..2*maxDecayLeaves` snow) using the pre-removal block state. Snowflakes fall in all 12 `VillagerType.SNOW` biomes (including `minecraft:ice_caves`) and from snow-capped trees in any biome.
+- **Pause and video-settings aware:** Freezes cleanly when singleplayer is paused (`Minecraft.isPaused()`) and respects `Options.particles()` (`ALL`, `DECREASED`, `MINIMAL`).
+- **Native 3-tab config screen and Mod Menu:** `General` (with `Windless Dimensions`), `Leaf Block Settings` (search, localized sort, `*` modified marker, mod-name tooltip, expandable per-block editor), and `Experimental` (with `leafSpawners`). Opens from Mod Menu or `/fallingleaves`.
 - **12 locales:** `de_de`, `en_us`, `es_ar`, `es_mx`, `ko_kr`, `pt_br`, `ru_ru`, `tr_tr`, `uk_ua`, `vi_vn`, `zh_cn`, `zh_tw`.
+
+## Commands
+
+All subcommands run locally on the client with Brigadier tab completion:
+
+- `/fallingleaves` or `/fallingleaves config` - open the config screen.
+- `/fallingleaves status` - print live particle, wind, filter, pause, event, and atlas stats.
+- `/fallingleaves colors` - log resolved RGB colors for all 14 vanilla leaf blocks at your position.
+- `/fallingleaves toggle <enabled|wind|vanilla|vanillaTextures|playerPlaced|blockHit|registerParticles|debug>` - toggle an option (`debug` also populates the `fallingleaves:status` F3 entry).
+- `/fallingleaves set <option> <value>` - set `leafSize`, `leafLifespan`, `leafSpawnRate`, `coniferLeafSpawnRate`, `snowflakeSpawnRate`, `minimumFreeSpaceBelow`, `startingSpawnRadius`, or `maxDecayLeaves`.
+- `/fallingleaves leaf <block_id> <vanilla|regular|conifer|cherry>` - change one block's particle implementation.
+- `/fallingleaves spawner <add|remove> <block_state>` - add or remove a custom leaf spawner (e.g. `minecraft:pink_wool` or `minecraft:bamboo[leaves=large]`).
+- `/fallingleaves reload` / `/fallingleaves reset` - reload or reset `config/fallingleaves.bcfg`.
 
 ## License & Attribution
 

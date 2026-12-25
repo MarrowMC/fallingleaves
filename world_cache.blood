@@ -295,6 +295,111 @@ priv fn pick_biome_rgb(kind: u8, tint: marrow.BiomeTint) -> u32 {
     }
 }
 
+/// Returns the first non-empty face index of `app` (preferring `APPEARANCE_FACE_DOWN = 0`), or `.None`.
+@budget(max_heap_allocs: 0)
+pub fn appearance_chosen_face(app: marrow.BlockAppearance) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < marrow.APPEARANCE_FACE_COUNT {
+        let ba: u32 = app.face_rgba[i] & 0xFFu32
+        let ta: u32 = app.face_tint_rgba[i] & 0xFFu32
+        if ba > 0u32 || ta > 0u32 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves a biome-blended `BiomeTint` for `app` at `(bx, by, bz)` using
+/// `WorldRead.block_tint_at` (exact `BlockColors.getTintSource(state, 0).colorInWorld`
+/// with explicit `state_id`, so decaying leaves still tint after removal) and
+/// `WorldRead.biome_climate_at` (blended `BiomeColors.getAverage*Color`), falling back
+/// to cached `WorldRead.biome_tints` (`MBT1`) when unavailable. Skips host calls when
+/// the chosen face is untinted or constant-pre-tinted (`TINT_NONE`).
+pub fn resolve_blended_tint_live(
+    dim: i32,
+    state_id: u32,
+    bx: i32, by: i32, bz: i32,
+    app: marrow.BlockAppearance,
+    mut biome_cache: BiomeCache,
+) -> marrow.BiomeTint needs { marrow.WorldRead } {
+    let .Some(f) = appearance_chosen_face(app) else {
+        return marrow.biome_tint_empty()
+    }
+    let tk: u8 = app.face_tint_kind[f]
+    if tk == marrow.TINT_NONE || (app.face_tint_rgba[f] & 0xFFu32) == 0u32 {
+        return marrow.biome_tint_empty()
+    }
+    if marrow.WorldRead.block_tint_at(dim, state_id, bx, by, bz, 0u8) is .Some(argb) {
+        let rgb: u32 = argb & 0x00FF_FFFFu32
+        return marrow.BiomeTint {
+            biome_id: 0u32,
+            grass_rgb: rgb,
+            grass_alt_rgb: rgb,
+            foliage_rgb: rgb,
+            dry_foliage_rgb: rgb,
+            water_rgb: rgb,
+        }
+    }
+    if marrow.WorldRead.biome_climate_at(dim, bx, by, bz) is .Some(cl) {
+        if cl.foliage_rgb != 0u32 || cl.grass_rgb != 0u32 || cl.dry_foliage_rgb != 0u32 || cl.water_rgb != 0u32 {
+            return marrow.BiomeTint {
+                biome_id: 0u32,
+                grass_rgb: cl.grass_rgb & 0x00FF_FFFFu32,
+                grass_alt_rgb: cl.grass_rgb & 0x00FF_FFFFu32,
+                foliage_rgb: cl.foliage_rgb & 0x00FF_FFFFu32,
+                dry_foliage_rgb: cl.dry_foliage_rgb & 0x00FF_FFFFu32,
+                water_rgb: cl.water_rgb & 0x00FF_FFFFu32,
+            }
+        }
+    }
+    let bid: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
+    lookup_biome_tint(mut biome_cache, bid)
+}
+
+/// Resolves the exact `0xAARRGGBB` tint for `ColorParticleOption(TINTED_LEAVES, argb)`
+/// matching `ClientLevel.getClientLeafTintColor` (with explicit `state_id` so constant-tinted
+/// `birch_leaves` and already-removed decaying leaves tint accurately).
+pub fn resolve_vanilla_leaf_tint_argb_live(
+    dim: i32,
+    state_id: u32,
+    bx: i32, by: i32, bz: i32,
+    mut biome_cache: BiomeCache,
+) -> u32 needs { marrow.WorldRead } {
+    if marrow.WorldRead.block_tint_at(dim, state_id, bx, by, bz, 0u8) is .Some(argb) {
+        return if (argb >> 24u32) == 0u32 { 0xFF00_0000u32 | argb } else { argb }
+    }
+    if marrow.WorldRead.biome_climate_at(dim, bx, by, bz) is .Some(cl) {
+        if cl.foliage_rgb != 0u32 {
+            return 0xFF00_0000u32 | (cl.foliage_rgb & 0x00FF_FFFFu32)
+        }
+    }
+    let bid: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
+    let bt: marrow.BiomeTint = lookup_biome_tint(mut biome_cache, bid)
+    if bt == marrow.biome_tint_empty() {
+        0xFFFF_FFFFu32
+    } else {
+        0xFF00_0000u32 | (bt.foliage_rgb & 0x00FF_FFFFu32)
+    }
+}
+
+/// Returns `true` when the zoomed biome at `(bx, by, bz)` maps to `VillagerType.SNOW`
+/// (uses `WorldRead.biome_climate_at`'s zoomed `biome_hash`, falling back to quart-cell `biome_at`).
+pub fn is_snowy_biome_live(
+    kh: KnownHashes,
+    biome_cache: BiomeCache,
+    dim: i32,
+    bx: i32, by: i32, bz: i32,
+) -> bool needs { marrow.WorldRead } {
+    if marrow.WorldRead.biome_climate_at(dim, bx, by, bz) is .Some(cl) {
+        if cl.biome_hash != 0u64 {
+            return is_snowy_villager_biome_hash(kh, cl.biome_hash)
+        }
+    }
+    let bid: u32 = marrow.WorldRead.biome_at(dim, bx, by, bz)
+    biome_cache.is_snowy(bid)
+}
+
 /// Computes normalized sRGB `(r, g, b)` in `[0.0, 1.0]` for a falling leaf from the
 /// live-baked `BlockAppearance` (`APPEARANCE_FACE_DOWN`, falling back to the first
 /// non-empty face) and `BiomeTint` (zero hardcoded fake greens!).
@@ -568,6 +673,21 @@ pub fn classify_block_state(
             }
             if block_hash == kh.blk_snow || block_hash == kh.blk_snow_block || block_hash == kh.blk_powder_snow {
                 flags = flags | BC_SNOW_TOP
+            } else if !bid.starts_with("minecraft:") {
+                let cbuf: [u8; 192] = [0u8; 192]
+                let clen: i64 = marrow.WorldRead.block_class_name(state_id, mut cbuf)
+                if clen > 0i64 && clen <= 192i64 {
+                    let cn_opt: Option<str> = try {
+                        .Some(std.text.from_utf8_slice(cbuf[0u64..clen.to_u64()])?)
+                    } catch {
+                        std.Malformed { .. } => .None,
+                    }
+                    if cn_opt is .Some(cn) {
+                        if cn.contains("SnowLayerBlock") || cn.contains("PowderSnowBlock") {
+                            flags = flags | BC_SNOW_TOP
+                        }
+                    }
+                }
             }
             if tags_ready && marrow.Data.tag_has(kh.tag_blocks_fluid_flow, resource.key_from_bits(block_hash)) {
                 flags = flags | BC_BLOCKS_FLUID_FLOW
@@ -974,6 +1094,73 @@ pub fn has_room_for_leaf_live(
         by += 1i32
     }
     true
+}
+
+/// Checks whether the block immediately below `Heightmap.Types.WORLD_SURFACE` at `(bx, bz)`
+/// is a `SnowLayerBlock`, `Blocks.SNOW_BLOCK`, or `PowderSnowBlock` (matches upstream
+/// `LeafUtil.spawnSnowParticles`).
+pub fn is_top_block_snow_live(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    dim: i32,
+    bx: i32,
+    bz: i32,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let .Some(hy) = marrow.WorldRead.heightmap_y(dim, marrow.HEIGHTMAP_WORLD_SURFACE, bx, bz) else {
+        return false
+    }
+    let top_id: u32 = marrow.WorldRead.get_block(dim, bx, hy - 1i32, bz)
+    if top_id == 0u32 || top_id == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    let te: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, top_id)
+    (te.flags & BC_SNOW_TOP) != 0u16
+}
+
+/// Returns `true` when `(bx, by - 1, bz)` has a full `Direction.UP` collision face
+/// (matches vanilla `FallingParticlesLeavesBlock.makeFallingLeavesParticles` `isFaceFull`
+/// kept by upstream `LeafTickMixin2.skipCheck` when `implementation == VANILLA`).
+pub fn is_below_top_face_full_live(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    dim: i32,
+    bx: i32, by: i32, bz: i32,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let below_id: u32 = marrow.WorldRead.get_block(dim, bx, by - 1i32, bz)
+    if below_id == marrow.BLOCK_UNLOADED {
+        return true
+    }
+    if below_id == 0u32 {
+        return false
+    }
+    let be: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, below_id)
+    let eps: f32 = 0.0001f32
+    if be.box_count == 1u32 {
+        return be.box0[0u64] <= eps && be.box0[2u64] <= eps
+            && be.box0[3u64] >= 1.0f32 - eps && be.box0[4u64] >= 1.0f32 - eps && be.box0[5u64] >= 1.0f32 - eps
+    }
+    if be.box_count > 1u32 {
+        let extra: [f32; 48] = [0.0f32; 48]
+        let want: u32 = if be.box_count > 8u32 { 8u32 } else { be.box_count }
+        let got: u32 = marrow.WorldRead.block_boxes(be.first_box, mut extra[0u64..(want.to_u64() * 6u64)])
+        let i: u64 = 0u64
+        while i < got.to_u64() {
+            let o: u64 = i * 6u64
+            if extra[o] <= eps && extra[o + 2u64] <= eps
+                && extra[o + 3u64] >= 1.0f32 - eps && extra[o + 4u64] >= 1.0f32 - eps && extra[o + 5u64] >= 1.0f32 - eps
+            {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    false
 }
 
 /// Reads all `"ns:path"` lines from `marrow.Data.registry_ids(reg_hash)` in exact registry order.

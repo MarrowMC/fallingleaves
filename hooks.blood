@@ -18,7 +18,9 @@ pub enum ToggleOption {
     PlayerPlaced
     /// `leavesOnBlockHit`.
     BlockHit
-    /// `displayDebugData`.
+    /// `registerParticles` (takes effect on next launch via `PART_FLAG_CONFIG_GATED`).
+    RegisterParticles
+    /// `displayDebugData` (enables debug logging and `fallingleaves:status` F3 facts).
     Debug
 }
 
@@ -53,9 +55,9 @@ pub enum ClientCommand {
     ReloadConfig
     /// Reset config to upstream `2.0.9` defaults and save.
     ResetConfig
-    /// Print live pool, wind, atlas, and config status.
+    /// Print live pool, wind, atlas, filter, pause, and event status.
     Status
-    /// Print live `BlockAppearance` + `BiomeTint` resolved RGB for the 14 vanilla leaves.
+    /// Print live `BlockAppearance` + `block_tint_at` / blended `BiomeClimate` RGB for all 14 vanilla leaves.
     Colors
     /// Toggle a boolean option and save.
     Toggle(ToggleOption)
@@ -78,6 +80,7 @@ priv fn parse_toggle_opt(s: str) -> Option<ToggleOption> {
     else if s == "vanillaTextures" || s == "useVanillaTextures" { .Some(.VanillaTextures) }
     else if s == "playerPlaced" || s == "dropFromPlayerPlacedBlocks" { .Some(.PlayerPlaced) }
     else if s == "blockHit" || s == "leavesOnBlockHit" { .Some(.BlockHit) }
+    else if s == "registerParticles" { .Some(.RegisterParticles) }
     else if s == "debug" || s == "displayDebugData" { .Some(.Debug) }
     else { .None }
 }
@@ -172,6 +175,7 @@ priv fn apply_toggle_opt(mut cfg: Config, opt: ToggleOption) -> (str, bool) {
         .VanillaTextures => { cfg.use_vanilla_textures = !cfg.use_vanilla_textures; ("useVanillaTextures", cfg.use_vanilla_textures) },
         .PlayerPlaced => { cfg.drop_from_player_placed_blocks = !cfg.drop_from_player_placed_blocks; ("dropFromPlayerPlacedBlocks", cfg.drop_from_player_placed_blocks) },
         .BlockHit => { cfg.leaves_on_block_hit = !cfg.leaves_on_block_hit; ("leavesOnBlockHit", cfg.leaves_on_block_hit) },
+        .RegisterParticles => { cfg.register_particles = !cfg.register_particles; ("registerParticles", cfg.register_particles) },
         .Debug => { cfg.display_debug_data = !cfg.display_debug_data; ("displayDebugData", cfg.display_debug_data) },
     }
 }
@@ -189,6 +193,86 @@ priv fn apply_int_opt(mut cfg: Config, opt: IntOption, raw_v: i32) -> (str, i32)
     }
 }
 
+/// Installs or clears the 6-hash `animateTick`-scoped vanilla leaf particle suppression rule
+/// (`LeafTickMixin2`), leaving `/particle` commands and our own `Gpu.spawn_client_particle`
+/// emissions untouched.
+priv fn sync_particle_filter(mut st: LiveState) needs { marrow.Gpu } {
+    let want: bool = st.in_world && st.config.enabled
+    if !st.filter_dirty && st.filter_active == want {
+        return
+    }
+    if want {
+        let kh: KnownHashes = st.known
+        let hashes: [u64; 6] = [
+            kh.part_tinted_leaves,
+            kh.part_cherry_leaves,
+            kh.part_pale_oak_leaves,
+            kh.part_red_poplar_leaves,
+            kh.part_orange_poplar_leaves,
+            kh.part_yellow_poplar_leaves,
+        ]
+        if marrow.Gpu.set_particle_filter(
+            hashes,
+            marrow.PARTICLE_FILTER_SUPPRESS,
+            marrow.PARTICLE_FILTER_SCOPE_ANIMATE_TICK,
+            0u64,
+        ) {
+            st.filter_active = true
+            st.filter_dirty = false
+        }
+    } else {
+        let empty: [u64; 0] = []
+        let _ok: bool = marrow.Gpu.set_particle_filter(
+            empty,
+            marrow.PARTICLE_FILTER_OFF,
+            marrow.PARTICLE_FILTER_SCOPE_ALL,
+            0u64,
+        )
+        st.filter_active = false
+        st.filter_dirty = false
+    }
+}
+
+priv fn clear_particle_filter() needs { marrow.Gpu } {
+    let empty: [u64; 0] = []
+    let _ok: bool = marrow.Gpu.set_particle_filter(
+        empty,
+        marrow.PARTICLE_FILTER_OFF,
+        marrow.PARTICLE_FILTER_SCOPE_ALL,
+        0u64,
+    )
+}
+
+priv fn sync_debug_entry(mut st: LiveState, force: bool) needs { marrow.Ui } {
+    if !st.config.display_debug_data {
+        if st.debug_active {
+            let _c: bool = marrow.Ui.debug_clear(st.known.debug_entry)
+            st.debug_active = false
+        }
+        return
+    }
+    if !st.debug_registered {
+        let flags: u8 = marrow.DEBUG_ENTRY_FLAG_DEFAULT_IN_OVERLAY
+            | marrow.DEBUG_ENTRY_FLAG_ALLOW_REDUCED
+            | marrow.DEBUG_ENTRY_FLAG_PREFER_RIGHT
+        if marrow.Ui.debug_register_entry(DEBUG_ENTRY_ID, "Falling Leaves", flags) {
+            st.debug_registered = true
+        }
+    }
+    if !st.debug_registered || (!force && (st.world_ticks % 10u64) != 0u64) {
+        return
+    }
+    let eh: u64 = st.known.debug_entry
+    let ws: str = wind_state_name(st.wind.state)
+    let wsp: str = format_f32_2dp(std.f64.sqrt((st.wind.wind_x * st.wind.wind_x + st.wind.wind_z * st.wind.wind_z).to_f64()).to_f32())
+    let opt_s: str = particle_status_name(st.particle_status)
+    let _f1: bool = marrow.Ui.debug_set_fact(eh, "Particles", "${st.pool.count}/${MAX_PARTICLES} (tot ${st.pool.total_spawned}, ${opt_s})")
+    let _f2: bool = marrow.Ui.debug_set_fact(eh, "Wind", "${ws} (${wsp} b/t)")
+    let _f3: bool = marrow.Ui.debug_set_fact(eh, "Events", "hit ${st.total_hit_events}/${st.total_hit_spawned} decay ${st.total_decay_events}/${st.total_decay_spawned}")
+    let _f4: bool = marrow.Ui.debug_set_fact(eh, "Atlas", "${st.atlas.uvs.len()} slots (reloads ${st.atlas_reloads}) filter=${st.filter_active}")
+    st.debug_active = true
+}
+
 priv fn upload_atlas_rgba(mut st: LiveState, move atlas: SpriteAtlas, rgba: [u8]) needs { marrow.Core, marrow.Gpu } {
     // `flags = 0` selects nearest-neighbor, clamp-to-edge (`MRHI_HANDLE_SAMPLER_NEAREST`).
     let tid: u32 = marrow.Gpu.texture_upload_rgba8(ATLAS_SIZE, ATLAS_SIZE, rgba, 0u32)
@@ -197,10 +281,10 @@ priv fn upload_atlas_rgba(mut st: LiveState, move atlas: SpriteAtlas, rgba: [u8]
         marrow.Core.log(marrow.LogLevel.Warn, "fallingleaves: failed to upload 256x256 particle atlas")
         return
     }
-    if st.atlas_tex_id != 0u32 && st.atlas_tex_id != tid {
+    let had_old: bool = st.atlas_tex_id != 0u32
+    if had_old && st.atlas_tex_id != tid {
         let _old: bool = marrow.Gpu.tex_destroy(st.atlas_tex_id)
     }
-    let had_old: bool = st.atlas_tex_id != 0u32
     st.atlas_tex_id = tid
     st.atlas_upload_failed = false
     st.atlas_dirty = false
@@ -214,12 +298,14 @@ priv fn upload_atlas_rgba(mut st: LiveState, move atlas: SpriteAtlas, rgba: [u8]
     let from_rm: bool = atlas.loaded_from_resources
     st.atlas = move atlas
     if had_old {
+        st.atlas_reloads += 1u32
         // Avoid stale sprite_slot indices after a resource-pack reload.
         st.pool.clear()
     }
+    let rel: u32 = st.atlas_reloads
     marrow.Core.log(
         marrow.LogLevel.Info,
-        "fallingleaves: uploaded 256x256 atlas tex_id=${tid} rm=${from_rm} slots=${n_uv} reg=${n_reg} con=${n_con} snow=${n_snw} cherry=${n_chr} tinted=${n_tin} custom=${n_cus}",
+        "fallingleaves: uploaded 256x256 atlas tex_id=${tid} rm=${from_rm} slots=${n_uv} reg=${n_reg} con=${n_con} snow=${n_snw} cherry=${n_chr} tinted=${n_tin} custom=${n_cus} reloads=${rel}",
     )
 }
 
@@ -305,17 +391,25 @@ priv fn fmt_rgb_hex(r: f32, g: f32, b: f32) -> str {
 priv fn log_leaf_colors(mut st: LiveState) needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
     let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
     let pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
-    let bid: u32 = marrow.WorldRead.biome_at(dim, floor_i32(pos.x), floor_i32(pos.y), floor_i32(pos.z))
-    let tint: marrow.BiomeTint = lookup_biome_tint(mut st.biome_cache, bid)
+    let px: i32 = floor_i32(pos.x)
+    let py: i32 = floor_i32(pos.y)
+    let pz: i32 = floor_i32(pos.z)
+    let bid: u32 = marrow.WorldRead.biome_at(dim, px, py, pz)
+    let blended: bool = if marrow.WorldRead.biome_climate_at(dim, px, py, pz) is .Some(cl) {
+        (cl.flags & marrow.CLIMATE_FLAG_BLENDED_TINTS) != 0u8
+    } else {
+        false
+    }
     let epoch: u64 = marrow.WorldRead.appearance_epoch()
     let ids: Vec<str> = vanilla_leaf_ids()
-    let line: str = "[FallingLeaves] colors epoch=${epoch} biome=${bid}:"
+    let line: str = "[FallingLeaves] colors epoch=${epoch} biome=${bid} blended=${blended}:"
     let i: u64 = 0u64
     while i < ids.len() {
         let id: str = ids[i].clone()
         let short: str = if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id.clone() }
         if marrow.WorldRead.block_state_id(id) is .Some(sid) {
             let app: marrow.BlockAppearance = lookup_block_appearance(mut st.app_cache, sid)
+            let tint: marrow.BiomeTint = resolve_blended_tint_live(dim, sid, px, py, pz, app, mut st.biome_cache)
             let (r, g, b): (f32, f32, f32) = resolve_leaf_color(app, tint, false)
             let hx: str = fmt_rgb_hex(r, g, b)
             let tk: u8 = app.face_tint_kind[0u64]
@@ -326,7 +420,7 @@ priv fn log_leaf_colors(mut st: LiveState) needs { marrow.Core, marrow.Ui, marro
         i += 1u64
     }
     marrow.Core.log(marrow.LogLevel.Info, line)
-    let _m: bool = marrow.Ui.add_client_message("[FallingLeaves] Logged resolved leaf colors (epoch=${epoch}, biome=${bid}).", marrow.CLIENT_MSG_SYSTEM)
+    let _m: bool = marrow.Ui.add_client_message("[FallingLeaves] Logged resolved leaf colors (epoch=${epoch}, biome=${bid}, blended=${blended}).", marrow.CLIENT_MSG_SYSTEM)
 }
 
 /// One-time initialization hook (`.Init`).
@@ -344,10 +438,12 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
     marrow.Core.log(marrow.LogLevel.Info, "Falling Leaves initialized (unofficial Marrow port of 2.0.9)")
 }
 
-/// One-time shutdown hook (`.Shutdown`). Releases the GPU atlas texture and drops mod state.
+/// One-time shutdown hook (`.Shutdown`). Clears the particle filter, releases the GPU atlas
+/// texture, and drops mod state.
 pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
     if try_claim_state() is .Some(lease) {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        clear_particle_filter()
         if sl[0u64].atlas_tex_id != 0u32 {
             let _ok: bool = marrow.Gpu.tex_destroy(sl[0u64].atlas_tex_id)
             sl[0u64].atlas_tex_id = 0u32
@@ -420,7 +516,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
     let vitals_opt: Option<marrow.PlayerVitals> = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID)
     if vitals_opt.is_none() {
         if sl[0u64].in_world {
-            // Disconnected from world: clear particles, caches, and any in-world config screen.
+            clear_particle_filter()
             sl[0u64].reset_world(true)
         } else {
             // Keep config screen alive when opened over TitleScreen via Mod Menu.
@@ -442,6 +538,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
         sl[0u64].biome_cache.reset()
         sl[0u64].tags_ready = false
         sl[0u64].leaves_synced = false
+        sl[0u64].filter_dirty = true
         sl[0u64].in_world = true
         sl[0u64].last_dim = dim
         sl[0u64].last_dim_epoch = wid.dim_epoch
@@ -456,19 +553,47 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
     }
 
     reconcile_config_screen(mut sl[0u64])
+    sync_particle_filter(mut sl[0u64])
 
-    // Detect client resource reload via `WorldRead.appearance_epoch()` (clears `TextureCache`
-    // and rebuilds the dynamic particle sprite atlas from `DATA_DOMAIN_CLIENT`).
+    // Read `Options.particles()` and `Options.biomeBlendRadius()`.
+    if marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_PARTICLES) is .Some(pv) {
+        sl[0u64].particle_status = particle_status_from_i32(pv)
+    }
+    if marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_BIOME_BLEND_RADIUS) is .Some(br) {
+        if sl[0u64].last_biome_blend != -1i32 && sl[0u64].last_biome_blend != br {
+            sl[0u64].biome_cache.invalidate_tints()
+        }
+        sl[0u64].last_biome_blend = br
+    }
+
+    // Detect client resource reload (`F3+T` / pack change) via `WorldRead.appearance_epoch()`.
+    // `Mc264DataResources.invalidateClient()` runs before `appearance_epoch` increments.
     let epoch: u64 = marrow.WorldRead.appearance_epoch()
     if epoch != sl[0u64].app_cache.epoch {
         sl[0u64].app_cache.epoch = epoch
         sl[0u64].app_cache.invalidate()
         sl[0u64].biome_cache.invalidate_tints()
+        sl[0u64].config_screen.leaf_rows_dirty = true
         sl[0u64].atlas_dirty = true
         sl[0u64].atlas_upload_failed = false
     }
     if sl[0u64].atlas_dirty {
         ensure_atlas_from_resources(mut sl[0u64])
+    }
+
+    // Exact `Minecraft.isPaused()` (pauses singleplayer, stays running on multiplayer PauseScreen).
+    let cam_paused: bool = (marrow.Gpu.camera_state().flags & marrow.CAMERA_FLAG_PAUSED) != 0u8
+    let hud_paused: bool = if marrow.Ui.hud_bars() is .Some(hb) {
+        (hb.flags & marrow.HUD_BAR_FLAG_PAUSED) != 0u32
+    } else {
+        false
+    }
+    let paused: bool = cam_paused || hud_paused
+    sl[0u64].is_paused = paused
+    if paused {
+        sl[0u64].paused_ticks += 1u64
+        sync_debug_entry(mut sl[0u64], false)
+        return
     }
 
     let wt: u64 = sl[0u64].world_ticks
@@ -499,6 +624,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
         sl[0u64].leaves_synced = true
         if added > 0u32 {
             sl[0u64].block_cache.invalidate()
+            sl[0u64].config_screen.leaf_rows_dirty = true
             if sl[0u64].config.display_debug_data {
                 marrow.Core.log(marrow.LogLevel.Info, "fallingleaves: discovered ${added} additional #minecraft:leaves block(s)")
             }
@@ -512,11 +638,21 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
         sl[0u64].active_dim_hash = resolve_dimension_hash(sl[0u64].known, wid, dim)
     }
 
-    // Note: exact `Minecraft.isPaused()` (singleplayer pause vs non-pausing multiplayer
-    // PauseScreen, plus F3+Esc / OptionsScreen) and `Options.particles()` await `GAP-VIS-01`.
+    let player_pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    if !std.f64.is_finite(player_pos.x) || !std.f64.is_finite(player_pos.y) || !std.f64.is_finite(player_pos.z) {
+        return
+    }
+    let px: i32 = floor_i32(player_pos.x)
+    let py: i32 = floor_i32(player_pos.y)
+    let pz: i32 = floor_i32(player_pos.z)
+
     let winfo: Option<marrow.WorldInfo> = marrow.WorldRead.world_info(dim)
     sl[0u64].light_env = light_env_from_world(dim, winfo)
-    let can_weather: bool = dim != -1i32 && dim != 1i32
+    let can_weather: bool = if marrow.WorldRead.biome_climate_at(dim, px, py, pz) is .Some(cl) {
+        (cl.flags & marrow.CLIMATE_FLAG_CAN_HAVE_WEATHER) != 0u8
+    } else {
+        dim != -1i32 && dim != 1i32
+    }
     let (is_raining, is_thundering): (bool, bool) = if can_weather {
         if winfo is .Some(wi) {
             (wi.rain > RAIN_LEVEL_THRESHOLD, wi.thunder > THUNDER_LEVEL_THRESHOLD)
@@ -527,12 +663,66 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
         (false, false)
     }
 
-    let player_pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
-    if !std.f64.is_finite(player_pos.x) || !std.f64.is_finite(player_pos.y) || !std.f64.is_finite(player_pos.z) {
-        return
-    }
+    tick_simulation(mut sl[0u64], dim, is_raining, is_thundering, px, py, pz)
+    sync_debug_entry(mut sl[0u64], false)
+}
 
-    tick_simulation(mut sl[0u64], dim, is_raining, is_thundering, player_pos)
+priv fn poll_client_block_events(mut st: LiveState, dim: i32) needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+    let kh: KnownHashes = st.known
+    let tags_ready: bool = st.tags_ready
+    let status: ParticleStatus = st.particle_status
+    let season: Option<Season> = st.current_season
+    let rng: JavaRandom = st.rng
+    let pass: u32 = 0u32
+    while pass < 2u32 {
+        let got: u32 = marrow.WorldRead.client_block_events(st.last_blk_ev_seq, mut st.blk_ev_buf)
+        if got == 0u32 {
+            break
+        }
+        let n: u64 = if got.to_u64() > st.blk_ev_buf.len() { st.blk_ev_buf.len() } else { got.to_u64() }
+        let i: u64 = 0u64
+        while i < n {
+            let ev: marrow.ClientBlockEvent = st.blk_ev_buf[i]
+            if ev.seq > st.last_blk_ev_seq {
+                st.last_blk_ev_seq = ev.seq
+            }
+            if ev.dim == dim {
+                if ev.kind == marrow.CLIENT_BLK_EV_ATTACK_START {
+                    let (matched, ln, sn): (bool, u32, u32) = handle_leaf_block_hit_live(
+                        mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
+                        kh, st.config, st.spawners.view_of(), tags_ready, status, season,
+                        dim, ev.x, ev.y, ev.z, ev.state_id, mut rng,
+                    )
+                    if matched {
+                        st.total_hit_events += 1u64
+                        st.total_hit_spawned += (ln + sn).to_u64()
+                        if st.config.display_debug_data {
+                            marrow.Core.log(marrow.LogLevel.Info, "fallingleaves: hit (${ev.x},${ev.y},${ev.z}) -> leaves=${ln} snow=${sn}")
+                        }
+                    }
+                } else if ev.kind == marrow.CLIENT_BLK_EV_LEAF_DECAY {
+                    let (matched, ln, sn): (bool, u32, u32) = handle_leaf_decay_live(
+                        mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
+                        kh, st.config, st.spawners.view_of(), tags_ready, status, season,
+                        dim, ev.x, ev.y, ev.z, ev.state_id, mut rng,
+                    )
+                    if matched {
+                        st.total_decay_events += 1u64
+                        st.total_decay_spawned += (ln + sn).to_u64()
+                        if st.config.display_debug_data {
+                            marrow.Core.log(marrow.LogLevel.Info, "fallingleaves: decay (${ev.x},${ev.y},${ev.z}) -> leaves=${ln} snow=${sn}")
+                        }
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if n < marrow.CLIENT_BLK_POLL_MAX {
+            break
+        }
+        pass += 1u32
+    }
+    st.rng = rng
 }
 
 priv fn tick_simulation(
@@ -540,14 +730,19 @@ priv fn tick_simulation(
     dim: i32,
     is_raining: bool,
     is_thundering: bool,
-    player_pos: marrow.Vec3d,
-) needs { marrow.WorldRead, marrow.Data } {
+    px: i32, py: i32, pz: i32,
+) needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Data } {
     st.pool.begin_tick()
 
     // Matches `ParticleManagerMixin.tick`: advance `Wind` only when `CONFIG.enabled`.
     if st.config.enabled {
+        let prev_ws: WindState = st.wind.state
         let windless: bool = is_windless_dim_hash(st.windless_hashes.view_of(), st.active_dim_hash)
         st.wind.tick(st.config.wind_enabled, windless, is_raining, is_thundering)
+        if st.config.display_debug_data && st.wind.state != prev_ws {
+            let nws: str = wind_state_name(st.wind.state)
+            marrow.Core.log(marrow.LogLevel.Info, "fallingleaves: new wind state ${nws}")
+        }
     }
 
     // Step existing particles (even if `enabled` was just toggled off, matching vanilla `ParticleEngine`).
@@ -555,32 +750,28 @@ priv fn tick_simulation(
     let wz: f32 = st.wind.wind_z
     let kh: KnownHashes = st.known
     let tags_ready: bool = st.tags_ready
+    let status: ParticleStatus = st.particle_status
     st.pool.tick_live(
         dim, is_raining, wx, wz,
         mut st.block_cache, kh, st.config, st.spawners.view_of(), tags_ready,
     )
 
+    // Drain client-side block-attack (`startDestroyBlock`) and leaf-decay (`LeavesBlock.randomTick`) events.
+    poll_client_block_events(mut st, dim)
+
     // Sample `ClientLevel.animateTick` (667 @ r=16 + 667 @ r=32) when enabled.
     if st.config.enabled {
-        let px: i32 = floor_i32(player_pos.x)
-        let py: i32 = floor_i32(player_pos.y)
-        let pz: i32 = floor_i32(player_pos.z)
         let rng: JavaRandom = st.rng
         let season: Option<Season> = st.current_season
         run_animate_tick_live(
             mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
-            kh, st.config, st.spawners.view_of(), tags_ready, season, dim, px, py, pz, mut rng,
+            kh, st.config, st.spawners.view_of(), tags_ready, status, season, dim, px, py, pz, mut rng,
         )
         st.rng = rng
     }
 
-    // Note on blocked live triggers (implemented & tested, awaiting Pillar J core primitives):
-    //   - `GAP-VIS-02`: drain `st.pool.pending_vanilla` (lava pop + `ParticleImplementation.Vanilla`)
-    //     via `Gpu.spawn_client_particle`.
-    //   - `GAP-VIS-05`: suppress vanilla `FallingParticlesLeavesBlock` emissions via `Gpu.set_particle_filter`.
-    //   - `GAP-VIS-06`: `WorldRead.heightmap_y(WORLD_SURFACE)` for snow-capped trees + blended `BiomeColors`.
-    //   - `GAP-FL-01`: call `handle_leaf_block_hit_live` from client `MultiPlayerGameMode.startDestroyBlock`.
-    //   - `GAP-FL-02`: call `handle_leaf_decay_live` from `old_state` / leaf-decay block change event.
+    // Emit queued `minecraft:lava` pops and `ParticleImplementation.Vanilla` leaves via `Gpu.spawn_client_particle`.
+    let _em: u32 = st.pool.drain_pending_vanilla(kh.part_lava)
 }
 
 priv fn render_live_vfx(mut st: LiveState, tid: u32, cam: marrow.CameraPose, lenv: LightEnv) needs { marrow.Gpu } {
@@ -683,6 +874,7 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.WorldRead, mar
             save_config(cfg)
             sl[0u64].apply_config(move cfg, true)
             sl[0u64].leaves_synced = false
+            sync_debug_entry(mut sl[0u64], true)
             let _m: bool = marrow.Ui.add_client_message("[FallingLeaves] Reset config to defaults.", marrow.CLIENT_MSG_SYSTEM)
         },
         .Status => {
@@ -692,8 +884,14 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.WorldRead, mar
             let con: u64 = sl[0u64].pool.spawned_conifer
             let chr: u64 = sl[0u64].pool.spawned_cherry
             let snw: u64 = sl[0u64].pool.spawned_snow
-            let van: u64 = sl[0u64].pool.total_vanilla_requested
-            let lava: u64 = sl[0u64].pool.total_lava_burned
+            let van_r: u64 = sl[0u64].pool.total_vanilla_requested
+            let van_e: u64 = sl[0u64].pool.total_vanilla_emitted
+            let lava_b: u64 = sl[0u64].pool.total_lava_burned
+            let lava_e: u64 = sl[0u64].pool.total_lava_emitted
+            let he: u64 = sl[0u64].total_hit_events
+            let hs: u64 = sl[0u64].total_hit_spawned
+            let de: u64 = sl[0u64].total_decay_events
+            let ds: u64 = sl[0u64].total_decay_spawned
             let ws: str = wind_state_name(sl[0u64].wind.state)
             let wspeed: f32 = std.f64.sqrt((sl[0u64].wind.wind_x * sl[0u64].wind.wind_x + sl[0u64].wind.wind_z * sl[0u64].wind.wind_z).to_f64()).to_f32()
             let wsp: str = format_f32_2dp(wspeed)
@@ -701,10 +899,14 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.WorldRead, mar
             let slots: u64 = sl[0u64].atlas.uvs.len()
             let nchr: u16 = sl[0u64].atlas.cherry.count
             let ntin: u16 = sl[0u64].atlas.vanilla_tinted.count
+            let rel: u32 = sl[0u64].atlas_reloads
+            let flt: bool = sl[0u64].filter_active
+            let opt_s: str = particle_status_name(sl[0u64].particle_status)
+            let pt: u64 = sl[0u64].paused_ticks
             let tr: bool = sl[0u64].tags_ready
             let nl: u64 = sl[0u64].config.leaf_settings.len()
             let en: bool = sl[0u64].config.enabled
-            let msg: str = "[FallingLeaves] en=${en} live=${live} tot=${tot} (reg=${reg} con=${con} chr=${chr} snw=${snw} vanReq=${van} lava=${lava}) wind=${ws}:${wsp} atlas=${tid}(${slots},c=${nchr},t=${ntin}) tags=${tr} leaves=${nl}"
+            let msg: str = "[FallingLeaves] en=${en} flt=${flt} opt=${opt_s} paused=${pt} live=${live} tot=${tot} (reg=${reg} con=${con} chr=${chr} snw=${snw} van=${van_e}/${van_r} lava=${lava_e}/${lava_b} hit=${he}/${hs} dec=${de}/${ds}) wind=${ws}:${wsp} atlas=${tid}(${slots},c=${nchr},t=${ntin},r=${rel}) tags=${tr} leaves=${nl}"
             let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
             marrow.Core.log(marrow.LogLevel.Info, msg)
         },
@@ -716,6 +918,9 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.WorldRead, mar
             let (name, val): (str, bool) = apply_toggle_opt(mut next, opt)
             save_config(next)
             sl[0u64].apply_config(move next, opt == ToggleOption.Wind)
+            if opt == ToggleOption.Debug {
+                sync_debug_entry(mut sl[0u64], true)
+            }
             let st_s: str = if val { "ON" } else { "OFF" }
             let msg: str = "[FallingLeaves] ${name}: ${st_s}"
             let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_ACTIONBAR)

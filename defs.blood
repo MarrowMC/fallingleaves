@@ -49,6 +49,8 @@ pub const ORANGE_POPLAR_LEAVES_PARTICLE_ID: str = "minecraft:orange_poplar_leave
 pub const YELLOW_POPLAR_LEAVES_PARTICLE_ID: str = "minecraft:yellow_poplar_leaves"
 /// Vanilla lava pop particle ID (spawned when a leaf lands in lava).
 pub const LAVA_PARTICLE_ID: str = "minecraft:lava"
+/// Optional F3 `DEBUG_SCREEN_ENTRY` identifier shown when `displayDebugData` is `true`.
+pub const DEBUG_ENTRY_ID: str = "fallingleaves:status"
 
 /// The 4 custom particle types in upstream `randommcsomethin.fallingleaves.init.Leaves`.
 @derive(Copy, Eq)
@@ -112,6 +114,16 @@ pub fn particle_status_from_i32(v: i32) -> ParticleStatus {
         .Minimal
     } else {
         .All
+    }
+}
+
+/// Returns the short display name of `s` (`ALL`, `DECREASED`, `MINIMAL`).
+@budget(max_heap_allocs: 0)
+pub fn particle_status_name(s: ParticleStatus) -> str {
+    match s {
+        .All => "ALL",
+        .Decreased => "DECREASED",
+        .Minimal => "MINIMAL",
     }
 }
 
@@ -402,6 +414,10 @@ pub struct KnownHashes {
     pub dim_the_nether: u64
     /// `minecraft:the_end` dimension.
     pub dim_the_end: u64
+    /// `fallingleaves:status` F3 debug entry hash.
+    pub debug_entry: u64
+    /// All 12 MC `26.4.1` `VillagerType.SNOW` biome hashes (for zoomed `BiomeClimate.biome_hash`).
+    pub snowy_biomes: [u64; 12]
 }
 
 /// Computes all `KnownHashes` once at initialization.
@@ -433,7 +449,38 @@ pub fn KnownHashes.new() -> KnownHashes {
         dim_overworld: prim.id_hash_full("minecraft:overworld")
         dim_the_nether: prim.id_hash_full("minecraft:the_nether")
         dim_the_end: prim.id_hash_full("minecraft:the_end")
+        debug_entry: prim.id_hash_full(DEBUG_ENTRY_ID)
+        snowy_biomes: [
+            prim.id_hash_full("minecraft:deep_frozen_ocean"),
+            prim.id_hash_full("minecraft:frozen_ocean"),
+            prim.id_hash_full("minecraft:frozen_river"),
+            prim.id_hash_full("minecraft:ice_spikes"),
+            prim.id_hash_full("minecraft:snowy_beach"),
+            prim.id_hash_full("minecraft:snowy_taiga"),
+            prim.id_hash_full("minecraft:snowy_plains"),
+            prim.id_hash_full("minecraft:grove"),
+            prim.id_hash_full("minecraft:snowy_slopes"),
+            prim.id_hash_full("minecraft:frozen_peaks"),
+            prim.id_hash_full("minecraft:jagged_peaks"),
+            prim.id_hash_full("minecraft:ice_caves"),
+        ]
     }
+}
+
+/// Returns `true` when `biome_hash` matches one of the 12 MC `26.4.1` `VillagerType.SNOW` biomes.
+@budget(max_heap_allocs: 0)
+pub fn is_snowy_villager_biome_hash(kh: KnownHashes, biome_hash: u64) -> bool {
+    if biome_hash == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 12u64 {
+        if kh.snowy_biomes[i] == biome_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Resolves the vanilla `ParticleOptions` spec for a `FallingParticlesLeavesBlock` hash.
@@ -470,15 +517,22 @@ priv fn make_part_def(color_rgba: u32, size: f32, gravity: f32, lifetime_ticks: 
     }
 }
 
-/// Registers all 4 `fallingleaves:*` particle types into `MCNT` `TBL_PARTICLE`.
+/// Registers all 4 `fallingleaves:*` `ParticleType<BlockParticleOption>` entries into `MCNT` `TBL_PARTICLE`.
 ///
-/// Harvested automatically by `marrow fuse --compile`. Note: `TBL_PARTICLE` currently
-/// registers `SimpleParticleType` with age-cycled sprites; `BlockParticleOption`,
-/// `PART_FLAG_RANDOM_SPRITE`, and `PART_FLAG_TRANSLUCENT` are tracked in `GAP-VIS-02` / `GAP-FL-04`.
+/// Harvested automatically by `marrow fuse --compile`. All 4 use `PART_FLAG_OVERRIDE_LIMITER`,
+/// `PART_FLAG_PHYSICS`, `PART_FLAG_RANDOM_SPRITE`, `PART_FLAG_TRANSLUCENT`, `PART_FLAG_BLOCK_STATE`,
+/// and `PART_FLAG_CONFIG_GATED` (respects `registerParticles = false` in `config/fallingleaves.bcfg`).
+/// `falling_leaf` and `falling_leaf_conifer` also enable `PART_FLAG_BLOCK_TINT`.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
-    let flags: u32 = content.PART_FLAG_OVERRIDE_LIMITER | content.PART_FLAG_PHYSICS
-    pack.add_particle(RESOURCE_NS, "falling_leaf", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.10f32, 200u16, flags))
-    pack.add_particle(RESOURCE_NS, "falling_leaf_conifer", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.10f32, 200u16, flags))
-    pack.add_particle(RESOURCE_NS, "falling_cherry", make_part_def(0xFFFF_FFFFu32, 0.05f32, 0.02f32, 200u16, flags))
-    pack.add_particle(RESOURCE_NS, "falling_snow", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.01875f32, 200u16, flags))
+    let base: u32 = content.PART_FLAG_OVERRIDE_LIMITER
+        | content.PART_FLAG_PHYSICS
+        | content.PART_FLAG_RANDOM_SPRITE
+        | content.PART_FLAG_TRANSLUCENT
+        | content.PART_FLAG_BLOCK_STATE
+        | content.PART_FLAG_CONFIG_GATED
+    let tinted: u32 = base | content.PART_FLAG_BLOCK_TINT
+    pack.add_particle(RESOURCE_NS, "falling_leaf", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.10f32, 200u16, tinted))
+    pack.add_particle(RESOURCE_NS, "falling_leaf_conifer", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.10f32, 200u16, tinted))
+    pack.add_particle(RESOURCE_NS, "falling_cherry", make_part_def(0xFFFF_FFFFu32, 0.05f32, 0.02f32, 200u16, base))
+    pack.add_particle(RESOURCE_NS, "falling_snow", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.01875f32, 200u16, base))
 }
