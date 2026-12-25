@@ -1,0 +1,1547 @@
+namespace fallingleaves
+
+// Client-side configuration matching upstream `FallingLeavesConfig` (v2, 2.0.9),
+// `LeafSettingsEntry`, `LeafSettingsTypeAdapter` (non-default-only serialization),
+// `GsonConfigSerializerMixin` (empty JSON -> defaults), and `Config.java` v0->v1->v2
+// migration.
+//
+// Persisted via `marrow.Save.cfg_get` / `cfg_set` into `<game_dir>/config/fallingleaves.bcfg`.
+// Session-only UI state (such as whether the config screen is open) is never persisted.
+
+/// Current config schema version (upstream `FallingLeavesConfig.version = 2`).
+pub const CONFIG_VERSION: i32 = 2i32
+/// Total number of persisted upstream `FallingLeavesConfig` fields.
+pub const CONFIG_OPTION_COUNT: u32 = 22u32
+
+/// Minimum `leafSize` (upstream `@BoundedDiscrete(min = 1, max = 10)`).
+pub const MIN_LEAF_SIZE: i32 = 1i32
+/// Maximum `leafSize`.
+pub const MAX_LEAF_SIZE: i32 = 10i32
+/// Default `leafSize` (`5 / 50.0 = 0.10`).
+pub const DEFAULT_LEAF_SIZE: i32 = 5i32
+
+/// Minimum `leafLifespan` in ticks (upstream `@BoundedDiscrete(min = 100, max = 600)`).
+pub const MIN_LEAF_LIFESPAN: i32 = 100i32
+/// Maximum `leafLifespan` in ticks.
+pub const MAX_LEAF_LIFESPAN: i32 = 600i32
+/// Default `leafLifespan` in ticks (`200` = 10 s).
+pub const DEFAULT_LEAF_LIFESPAN: i32 = 200i32
+
+/// Minimum spawn rate slider value (`leafSpawnRate`, `coniferLeafSpawnRate`, `snowflakeSpawnRate`).
+pub const MIN_SPAWN_RATE: i32 = 0i32
+/// Maximum spawn rate slider value (upstream `@BoundedDiscrete(max = 40)`).
+pub const MAX_SPAWN_RATE: i32 = 40i32
+/// Default `leafSpawnRate` (`20 / 20.0 * 0.01 = 1%`).
+pub const DEFAULT_LEAF_SPAWN_RATE: i32 = 20i32
+/// Default `coniferLeafSpawnRate` (`0`).
+pub const DEFAULT_CONIFER_SPAWN_RATE: i32 = 0i32
+/// Default `snowflakeSpawnRate` (`30 / 20.0 * 0.01 = 1.5%`).
+pub const DEFAULT_SNOWFLAKE_SPAWN_RATE: i32 = 30i32
+
+/// Minimum `minimumFreeSpaceBelow` in half-blocks (`1..=20`).
+pub const MIN_FREE_SPACE: i32 = 1i32
+/// Maximum `minimumFreeSpaceBelow` in half-blocks.
+pub const MAX_FREE_SPACE: i32 = 20i32
+/// Default `minimumFreeSpaceBelow` (`1` = 0.5 blocks).
+pub const DEFAULT_FREE_SPACE: i32 = 1i32
+
+/// Minimum `startingSpawnRadius` in blocks (`0..=23`).
+pub const MIN_STARTING_RADIUS: i32 = 0i32
+/// Maximum `startingSpawnRadius` in blocks.
+pub const MAX_STARTING_RADIUS: i32 = 23i32
+/// Default `startingSpawnRadius` (`0`).
+pub const DEFAULT_STARTING_RADIUS: i32 = 0i32
+
+/// Minimum `maxDecayLeaves` (`0..=30`).
+pub const MIN_MAX_DECAY_LEAVES: i32 = 0i32
+/// Maximum `maxDecayLeaves`.
+pub const MAX_MAX_DECAY_LEAVES: i32 = 30i32
+/// Default `maxDecayLeaves` (`9`).
+pub const DEFAULT_MAX_DECAY_LEAVES: i32 = 9i32
+
+/// Maximum per-leaf `spawnRateFactor` in the UI slider (`1500% = 15.0`).
+pub const MAX_LEAF_RATE_FACTOR: f32 = 15.0f32
+/// Maximum accepted multiplier for `fallSpawnRateFactor`, `winterSpawnRateFactor`, `decaySpawnRateFactor`.
+pub const MAX_GLOBAL_FACTOR: f32 = 100.0f32
+/// Default `fallSpawnRateFactor`.
+pub const DEFAULT_FALL_FACTOR: f32 = 1.8f32
+/// Default `winterSpawnRateFactor`.
+pub const DEFAULT_WINTER_FACTOR: f32 = 0.1f32
+/// Default `decaySpawnRateFactor`.
+pub const DEFAULT_DECAY_FACTOR: f32 = 2.6f32
+
+/// Maximum entries in `windlessDimensions` or `leafSpawners`.
+pub const MAX_LIST_ENTRIES: u64 = 128u64
+/// Maximum properties parsed on a single `leafSpawners` blockstate entry.
+pub const MAX_SPAWNER_PROPS: u64 = 16u64
+/// Maximum entries in `leafSettings`.
+pub const MAX_LEAF_SETTINGS: u64 = 512u64
+/// Maximum byte length of a single identifier or spawner entry.
+pub const MAX_ENTRY_BYTES: u64 = 192u64
+/// Maximum raw byte length of a single serialized `.bcfg` value (matches runtime 16 KiB cap).
+pub const MAX_CFG_RAW_BYTES: u64 = 16_000u64
+/// Maximum raw byte length accepted by `parse_config_json`.
+pub const MAX_JSON_BYTES: u64 = 131_072u64
+
+/// `.bcfg` key: `version`.
+pub const CFG_VERSION: str = "version"
+/// `.bcfg` key: `displayDebugData`.
+pub const CFG_DISPLAY_DEBUG: str = "displayDebugData"
+/// `.bcfg` key: `enabled`.
+pub const CFG_ENABLED: str = "enabled"
+/// `.bcfg` key: `alwaysUseVanillaParticles`.
+pub const CFG_ALWAYS_VANILLA: str = "alwaysUseVanillaParticles"
+/// `.bcfg` key: `useVanillaTextures`.
+pub const CFG_USE_VANILLA_TEXTURES: str = "useVanillaTextures"
+/// `.bcfg` key: `leafSize`.
+pub const CFG_LEAF_SIZE: str = "leafSize"
+/// `.bcfg` key: `leafLifespan`.
+pub const CFG_LEAF_LIFESPAN: str = "leafLifespan"
+/// `.bcfg` key: `leafSpawnRate`.
+pub const CFG_LEAF_SPAWN_RATE: str = "leafSpawnRate"
+/// `.bcfg` key: `coniferLeafSpawnRate`.
+pub const CFG_CONIFER_SPAWN_RATE: str = "coniferLeafSpawnRate"
+/// `.bcfg` key: `snowflakeSpawnRate`.
+pub const CFG_SNOWFLAKE_SPAWN_RATE: str = "snowflakeSpawnRate"
+/// `.bcfg` key: `dropFromPlayerPlacedBlocks`.
+pub const CFG_DROP_PLAYER_PLACED: str = "dropFromPlayerPlacedBlocks"
+/// `.bcfg` key: `leavesOnBlockHit`.
+pub const CFG_LEAVES_ON_HIT: str = "leavesOnBlockHit"
+/// `.bcfg` key: `minimumFreeSpaceBelow`.
+pub const CFG_MIN_FREE_SPACE: str = "minimumFreeSpaceBelow"
+/// `.bcfg` key: `windEnabled`.
+pub const CFG_WIND_ENABLED: str = "windEnabled"
+/// `.bcfg` key: `windlessDimensions`.
+pub const CFG_WINDLESS_DIMS: str = "windlessDimensions"
+/// `.bcfg` key: `leafSettings`.
+pub const CFG_LEAF_SETTINGS: str = "leafSettings"
+/// `.bcfg` key: `leafSpawners`.
+pub const CFG_LEAF_SPAWNERS: str = "leafSpawners"
+/// `.bcfg` key: `fallSpawnRateFactor`.
+pub const CFG_FALL_FACTOR: str = "fallSpawnRateFactor"
+/// `.bcfg` key: `winterSpawnRateFactor`.
+pub const CFG_WINTER_FACTOR: str = "winterSpawnRateFactor"
+/// `.bcfg` key: `startingSpawnRadius`.
+pub const CFG_STARTING_RADIUS: str = "startingSpawnRadius"
+/// `.bcfg` key: `decaySpawnRateFactor`.
+pub const CFG_DECAY_FACTOR: str = "decaySpawnRateFactor"
+/// `.bcfg` key: `maxDecayLeaves`.
+pub const CFG_MAX_DECAY_LEAVES: str = "maxDecayLeaves"
+/// `.bcfg` key: `registerParticles`.
+pub const CFG_REGISTER_PARTICLES: str = "registerParticles"
+
+priv const UNSET_SENTINEL: str = "__fl_unset__"
+priv const EMPTY_LIST_SENTINEL: str = "[]"
+priv const EMPTY_MAP_SENTINEL: str = "{}"
+
+/// Per-leaf-block configuration entry matching upstream `LeafSettingsEntry`.
+pub struct LeafSettingsEntry {
+    /// Canonical block identifier (`"ns:path"`).
+    pub block_id: str
+    /// Precomputed `xxh64(block_id, 0)`.
+    pub block_hash: u64
+    /// Chosen particle implementation (`VANILLA`, `REGULAR`, `CONIFER`, `CHERRY`).
+    pub particle_implementation: ParticleImplementation
+    /// Multiplier on the base (or conifer) spawn chance (`0.0..=15.0`).
+    pub spawn_rate_factor: f32
+    /// Whether this block uses `coniferLeafSpawnRate` instead of `leafSpawnRate`.
+    pub is_conifer_block: bool
+    /// Whether hitting or decaying this block spawns a burst of leaves.
+    pub spawn_breaking_leaves: bool
+}
+
+/// Compact `Copy` snapshot of one `LeafSettingsEntry` for zero-alloc hot paths.
+@derive(Copy, Eq)
+pub struct LeafSettingsValue {
+    /// Chosen particle implementation.
+    pub particle_implementation: ParticleImplementation
+    /// Multiplier on the base (or conifer) spawn chance.
+    pub spawn_rate_factor: f32
+    /// Whether this block uses `coniferLeafSpawnRate`.
+    pub is_conifer_block: bool
+    /// Whether hitting or decaying this block spawns a burst of leaves.
+    pub spawn_breaking_leaves: bool
+}
+
+/// Constructs a default `LeafSettingsEntry` for `block_id` via `ConfigDefaults`.
+pub fn LeafSettingsEntry.for_block(block_id: str) -> LeafSettingsEntry {
+    LeafSettingsEntry {
+        block_id: block_id.clone()
+        block_hash: prim.id_hash_full(block_id)
+        particle_implementation: default_implementation(block_id)
+        spawn_rate_factor: default_spawn_rate_factor(block_id)
+        is_conifer_block: is_conifer_default(block_id)
+        spawn_breaking_leaves: default_spawn_breaking_leaves(block_id)
+    }
+}
+
+/// Clones a `LeafSettingsEntry`.
+pub fn clone_leaf_entry(e: LeafSettingsEntry) -> LeafSettingsEntry {
+    LeafSettingsEntry {
+        block_id: e.block_id.clone()
+        block_hash: e.block_hash
+        particle_implementation: e.particle_implementation
+        spawn_rate_factor: e.spawn_rate_factor
+        is_conifer_block: e.is_conifer_block
+        spawn_breaking_leaves: e.spawn_breaking_leaves
+    }
+}
+
+/// Extracts the `Copy` `LeafSettingsValue` from `e`.
+@budget(max_heap_allocs: 0)
+pub fn LeafSettingsEntry.value(e: LeafSettingsEntry) -> LeafSettingsValue {
+    LeafSettingsValue {
+        particle_implementation: e.particle_implementation
+        spawn_rate_factor: e.spawn_rate_factor
+        is_conifer_block: e.is_conifer_block
+        spawn_breaking_leaves: e.spawn_breaking_leaves
+    }
+}
+
+/// Returns `true` when `e` equals `ConfigDefaults` for `e.block_id`
+/// (matches upstream `LeafSettingsEntry.isDefault`).
+@budget(max_heap_allocs: 0)
+pub fn LeafSettingsEntry.is_default(e: LeafSettingsEntry) -> bool {
+    e.particle_implementation == default_implementation(e.block_id)
+        && abs_f32(e.spawn_rate_factor - default_spawn_rate_factor(e.block_id)) < 0.0001f32
+        && e.is_conifer_block == is_conifer_default(e.block_id)
+        && e.spawn_breaking_leaves == default_spawn_breaking_leaves(e.block_id)
+}
+
+/// Effective implementation honoring `alwaysUseVanillaParticles` (`LeafSettingsEntry.getImplementation`).
+@budget(max_heap_allocs: 0)
+pub fn effective_implementation(v: LeafSettingsValue, always_vanilla: bool) -> ParticleImplementation {
+    if always_vanilla { .Vanilla } else { v.particle_implementation }
+}
+
+/// One `key=value` blockstate predicate on a `leafSpawners` entry.
+pub struct LeafSpawnerProp {
+    /// Property name (e.g. `"leaves"`).
+    pub key: str
+    /// Expected property value (e.g. `"large"`).
+    pub value: str
+}
+
+/// Parsed `leafSpawners` entry (e.g. `minecraft:pink_wool` or `minecraft:bamboo[leaves=large]`).
+pub struct LeafSpawnerSpec {
+    /// Canonical block ID (`"ns:path"`).
+    pub block_id: str
+    /// `xxh64(block_id, 0)`.
+    pub block_hash: u64
+    /// Optional required blockstate properties (empty matches every state of `block_id`).
+    pub props: Vec<LeafSpawnerProp>
+}
+
+/// Complete client configuration matching upstream `FallingLeavesConfig` (v2).
+pub struct Config {
+    /// Schema version (`2`).
+    pub version: i32
+    /// Enables extra debug log output (excluded from GUI, matches upstream).
+    pub display_debug_data: bool
+    /// Master toggle for Falling Leaves.
+    pub enabled: bool
+    /// Always use `ParticleImplementation.Vanilla` for every leaf block.
+    pub always_use_vanilla_particles: bool
+    /// Use vanilla `minecraft:tinted_leaves` textures for `Regular` leaves (unless overridden per block).
+    pub use_vanilla_textures: bool
+    /// Leaf size (`1..=10`; `get_leaf_size() = leaf_size / 50.0`).
+    pub leaf_size: i32
+    /// Leaf lifespan in ticks (`100..=600`).
+    pub leaf_lifespan: i32
+    /// Base regular leaf spawn rate (`0..=40`; `20` = `1%`).
+    pub leaf_spawn_rate: i32
+    /// Base conifer leaf spawn rate (`0..=40`; default `0`).
+    pub conifer_leaf_spawn_rate: i32
+    /// Snowflake spawn rate from snowy trees (`0..=40`; default `30` = `1.5%`).
+    pub snowflake_spawn_rate: i32
+    /// Whether `persistent=true` (player-placed) leaves drop particles.
+    pub drop_from_player_placed_blocks: bool
+    /// Whether hitting a leaf block drops `0..=3` leaves (and `0..=6` snow).
+    pub leaves_on_block_hit: bool
+    /// Required free vertical space below a leaf block, in half-blocks (`1..=20`).
+    pub minimum_free_space_below: i32
+    /// Whether stronger `WINDY`/`STORMY` wind states are allowed.
+    pub wind_enabled: bool
+    /// Dimension IDs where wind is forced to `CALM`.
+    pub windless_dimensions: Vec<str>
+    /// Per-block leaf settings (auto-populated for `#minecraft:leaves` + `leafSpawners`).
+    pub leaf_settings: Vec<LeafSettingsEntry>
+    /// Additional block IDs / blockstate strings that drop leaves.
+    pub leaf_spawners: Vec<str>
+    /// Spawn-rate multiplier during `Season.Fall`.
+    pub fall_spawn_rate_factor: f32
+    /// Spawn-rate multiplier during `Season.Winter`.
+    pub winter_spawn_rate_factor: f32
+    /// Chebyshev exclusion radius around the player (`0..=23`).
+    pub starting_spawn_radius: i32
+    /// Spawn-rate multiplier for decaying leaves (`distance=7, persistent=false`).
+    pub decay_spawn_rate_factor: f32
+    /// Maximum leaves spawned when a leaf block decays (`0..=30`, binomial `p=0.5`).
+    pub max_decay_leaves: i32
+    /// Whether to register `fallingleaves:*` particles for `/particle`.
+    pub register_particles: bool
+}
+
+/// Returns the default `windlessDimensions` (`minecraft:the_nether`, `minecraft:the_end`).
+pub fn default_windless_dimensions() -> Vec<str> {
+    ["minecraft:the_nether", "minecraft:the_end"]
+}
+
+/// Returns a `Config` populated with exact upstream `2.0.9` defaults (and the 14
+/// vanilla `26.4.1` leaf blocks preloaded into `leaf_settings`).
+pub fn Config.defaults() -> Config {
+    let settings: Vec<LeafSettingsEntry> = Vec.with_capacity<LeafSettingsEntry>(16u64)
+    let ids: Vec<str> = vanilla_leaf_ids()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        settings.push(LeafSettingsEntry.for_block(ids[i]))
+        i += 1u64
+    }
+    Config {
+        version: CONFIG_VERSION
+        display_debug_data: false
+        enabled: true
+        always_use_vanilla_particles: false
+        use_vanilla_textures: false
+        leaf_size: DEFAULT_LEAF_SIZE
+        leaf_lifespan: DEFAULT_LEAF_LIFESPAN
+        leaf_spawn_rate: DEFAULT_LEAF_SPAWN_RATE
+        conifer_leaf_spawn_rate: DEFAULT_CONIFER_SPAWN_RATE
+        snowflake_spawn_rate: DEFAULT_SNOWFLAKE_SPAWN_RATE
+        drop_from_player_placed_blocks: true
+        leaves_on_block_hit: true
+        minimum_free_space_below: DEFAULT_FREE_SPACE
+        wind_enabled: true
+        windless_dimensions: default_windless_dimensions()
+        leaf_settings: move settings
+        leaf_spawners: Vec.new<str>()
+        fall_spawn_rate_factor: DEFAULT_FALL_FACTOR
+        winter_spawn_rate_factor: DEFAULT_WINTER_FACTOR
+        starting_spawn_radius: DEFAULT_STARTING_RADIUS
+        decay_spawn_rate_factor: DEFAULT_DECAY_FACTOR
+        max_decay_leaves: DEFAULT_MAX_DECAY_LEAVES
+        register_particles: true
+    }
+}
+
+/// Upstream `FallingLeavesConfig.getLeafSize()` (`leafSize / 50.0f`).
+@budget(max_heap_allocs: 0)
+pub fn Config.get_leaf_size(c: Config) -> f32 {
+    c.leaf_size.to_f32() / 50.0f32
+}
+
+/// Upstream `FallingLeavesConfig.getBaseLeafSpawnChance()` (`(leafSpawnRate / 20.0f) * 0.01f`).
+@budget(max_heap_allocs: 0)
+pub fn Config.base_leaf_spawn_chance(c: Config) -> f32 {
+    (c.leaf_spawn_rate.to_f32() / 20.0f32) * DEFAULT_SPAWN_CHANCE
+}
+
+/// Upstream `FallingLeavesConfig.getBaseConiferLeafSpawnChance()`.
+@budget(max_heap_allocs: 0)
+pub fn Config.base_conifer_spawn_chance(c: Config) -> f32 {
+    (c.conifer_leaf_spawn_rate.to_f32() / 20.0f32) * DEFAULT_SPAWN_CHANCE
+}
+
+/// Upstream `FallingLeavesConfig.getSnowflakeSpawnChance()`.
+@budget(max_heap_allocs: 0)
+pub fn Config.snowflake_spawn_chance(c: Config) -> f32 {
+    (c.snowflake_spawn_rate.to_f32() / 20.0f32) * DEFAULT_SPAWN_CHANCE
+}
+
+/// Computes `LeafSettingsEntry.getSpawnChance()` for `v` under `c`.
+@budget(max_heap_allocs: 0)
+pub fn leaf_entry_spawn_chance(c: Config, v: LeafSettingsValue) -> f32 {
+    let base: f32 = if v.is_conifer_block { c.base_conifer_spawn_chance() } else { c.base_leaf_spawn_chance() }
+    v.spawn_rate_factor * base
+}
+
+/// Finds the index of `block_hash` in `c.leaf_settings`, or `c.leaf_settings.len()` if absent.
+@budget(max_heap_allocs: 0)
+pub fn Config.find_leaf_index(c: Config, block_hash: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < c.leaf_settings.len() {
+        if c.leaf_settings[i].block_hash == block_hash {
+            return i
+        }
+        i += 1u64
+    }
+    c.leaf_settings.len()
+}
+
+/// Ensures `block_id` exists in `c.leaf_settings` (creating a default entry if absent).
+/// Returns the entry index, or `.None` when invalid or at `MAX_LEAF_SETTINGS`.
+pub fn Config.ensure_leaf_entry(mut c: Config, block_id: str) -> Option<u64> {
+    if !is_valid_identifier(block_id) {
+        return .None
+    }
+    let h: u64 = prim.id_hash_full(block_id)
+    let idx: u64 = c.find_leaf_index(h)
+    if idx < c.leaf_settings.len() {
+        return .Some(idx)
+    }
+    if c.leaf_settings.len() >= MAX_LEAF_SETTINGS {
+        return .None
+    }
+    let new_idx: u64 = c.leaf_settings.len()
+    c.leaf_settings.push(LeafSettingsEntry.for_block(block_id))
+    .Some(new_idx)
+}
+
+/// Deep-clones a `Config`.
+pub fn clone_config(c: Config) -> Config {
+    let dims: Vec<str> = Vec.with_capacity<str>(c.windless_dimensions.len())
+    let i: u64 = 0u64
+    while i < c.windless_dimensions.len() {
+        dims.push(c.windless_dimensions[i].clone())
+        i += 1u64
+    }
+    let ls: Vec<LeafSettingsEntry> = Vec.with_capacity<LeafSettingsEntry>(c.leaf_settings.len())
+    let j: u64 = 0u64
+    while j < c.leaf_settings.len() {
+        ls.push(clone_leaf_entry(c.leaf_settings[j]))
+        j += 1u64
+    }
+    let sp: Vec<str> = Vec.with_capacity<str>(c.leaf_spawners.len())
+    let k: u64 = 0u64
+    while k < c.leaf_spawners.len() {
+        sp.push(c.leaf_spawners[k].clone())
+        k += 1u64
+    }
+    Config {
+        version: c.version
+        display_debug_data: c.display_debug_data
+        enabled: c.enabled
+        always_use_vanilla_particles: c.always_use_vanilla_particles
+        use_vanilla_textures: c.use_vanilla_textures
+        leaf_size: c.leaf_size
+        leaf_lifespan: c.leaf_lifespan
+        leaf_spawn_rate: c.leaf_spawn_rate
+        conifer_leaf_spawn_rate: c.conifer_leaf_spawn_rate
+        snowflake_spawn_rate: c.snowflake_spawn_rate
+        drop_from_player_placed_blocks: c.drop_from_player_placed_blocks
+        leaves_on_block_hit: c.leaves_on_block_hit
+        minimum_free_space_below: c.minimum_free_space_below
+        wind_enabled: c.wind_enabled
+        windless_dimensions: move dims
+        leaf_settings: move ls
+        leaf_spawners: move sp
+        fall_spawn_rate_factor: c.fall_spawn_rate_factor
+        winter_spawn_rate_factor: c.winter_spawn_rate_factor
+        starting_spawn_radius: c.starting_spawn_radius
+        decay_spawn_rate_factor: c.decay_spawn_rate_factor
+        max_decay_leaves: c.max_decay_leaves
+        register_particles: c.register_particles
+    }
+}
+
+/// Returns `true` when `c` matches all upstream `2.0.9` defaults (ignoring order of
+/// `windless_dimensions` and ignoring default-valued `leaf_settings` entries).
+pub fn config_is_default(c: Config) -> bool {
+    if c.display_debug_data
+        || !c.enabled
+        || c.always_use_vanilla_particles
+        || c.use_vanilla_textures
+        || c.leaf_size != DEFAULT_LEAF_SIZE
+        || c.leaf_lifespan != DEFAULT_LEAF_LIFESPAN
+        || c.leaf_spawn_rate != DEFAULT_LEAF_SPAWN_RATE
+        || c.conifer_leaf_spawn_rate != DEFAULT_CONIFER_SPAWN_RATE
+        || c.snowflake_spawn_rate != DEFAULT_SNOWFLAKE_SPAWN_RATE
+        || !c.drop_from_player_placed_blocks
+        || !c.leaves_on_block_hit
+        || c.minimum_free_space_below != DEFAULT_FREE_SPACE
+        || !c.wind_enabled
+        || c.leaf_spawners.len() != 0u64
+        || abs_f32(c.fall_spawn_rate_factor - DEFAULT_FALL_FACTOR) >= 0.0001f32
+        || abs_f32(c.winter_spawn_rate_factor - DEFAULT_WINTER_FACTOR) >= 0.0001f32
+        || c.starting_spawn_radius != DEFAULT_STARTING_RADIUS
+        || abs_f32(c.decay_spawn_rate_factor - DEFAULT_DECAY_FACTOR) >= 0.0001f32
+        || c.max_decay_leaves != DEFAULT_MAX_DECAY_LEAVES
+        || !c.register_particles
+    {
+        return false
+    }
+    if c.windless_dimensions.len() != 2u64 {
+        return false
+    }
+    if !vec_contains_str(c.windless_dimensions.view_of(), "minecraft:the_nether")
+        || !vec_contains_str(c.windless_dimensions.view_of(), "minecraft:the_end")
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < c.leaf_settings.len() {
+        if !c.leaf_settings[i].is_default() {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `xs` contains `needle`.
+@budget(max_heap_allocs: 0)
+pub fn vec_contains_str(xs: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_ns_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_path_char(b: u8) -> bool {
+    is_ns_char(b) || b == '/'
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_prop_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+/// Returns `true` when `s` is a valid canonical Minecraft `ns:path` `Identifier`.
+@budget(max_heap_allocs: 0)
+pub fn is_valid_identifier(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 3u64 || n > MAX_ENTRY_BYTES {
+        return false
+    }
+    let colon: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ':' {
+            if colon != n {
+                return false
+            }
+            colon = i
+        } else if colon == n {
+            if !is_ns_char(b) {
+                return false
+            }
+        } else {
+            if !is_path_char(b) {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    colon > 0u64 && colon + 1u64 < n
+}
+
+/// Normalizes a Minecraft `Identifier` string (prepending `"minecraft:"` if no colon is
+/// present, matching `Identifier.parse`). Returns `""` when invalid.
+pub fn normalize_identifier(raw: str) -> str {
+    let t: str = raw.trim()
+    if t.len() == 0u64 || t.len() > MAX_ENTRY_BYTES {
+        return ""
+    }
+    if t.contains(":") {
+        if is_valid_identifier(t) { t } else { "" }
+    } else {
+        let full: str = "minecraft:${t}"
+        if is_valid_identifier(full) { full } else { "" }
+    }
+}
+
+/// Parses a `leafSpawners` entry such as `"minecraft:pink_wool"` or
+/// `"minecraft:bamboo[leaves=large,stage=1]"` (fail-closed, zero traps on non-ASCII).
+pub fn parse_leaf_spawner(raw: str) -> Option<LeafSpawnerSpec> {
+    let t: str = raw.trim()
+    let n: u64 = t.len()
+    if n == 0u64 || n > MAX_ENTRY_BYTES {
+        return .None
+    }
+    let k: u64 = 0u64
+    let bracket: u64 = n
+    while k < n {
+        let b: u8 = t.byte(k)
+        if b < 0x20u8 || b >= 0x7Fu8 {
+            return .None
+        }
+        if b == '[' && bracket == n {
+            bracket = k
+        }
+        k += 1u64
+    }
+    if bracket == n {
+        let id: str = normalize_identifier(t)
+        if id.len() == 0u64 {
+            return .None
+        }
+        let h: u64 = prim.id_hash_full(id)
+        return .Some(LeafSpawnerSpec { block_id: move id, block_hash: h, props: Vec.new<LeafSpawnerProp>() })
+    }
+    if t.byte(n - 1u64) != ']' || bracket == 0u64 {
+        return .None
+    }
+    let id_part: str = t[0u64..bracket].clone()
+    let id: str = normalize_identifier(id_part)
+    if id.len() == 0u64 {
+        return .None
+    }
+    let props: Vec<LeafSpawnerProp> = Vec.new<LeafSpawnerProp>()
+    let inner_start: u64 = bracket + 1u64
+    let inner_end: u64 = n - 1u64
+    if inner_start < inner_end {
+        let seg: u64 = inner_start
+        let i: u64 = inner_start
+        while i <= inner_end {
+            if i == inner_end || t.byte(i) == ',' {
+                let pair: str = t[seg..i].trim()
+                if pair.len() == 0u64 {
+                    return .None
+                }
+                let eq: u64 = try {
+                    pair.find("=")?
+                } catch {
+                    NotFound { .. } => return .None,
+                }
+                let pk: str = pair[0u64..eq].trim()
+                let pv: str = pair[(eq + 1u64)..pair.len()].trim()
+                if pk.len() == 0u64 || pv.len() == 0u64 || !is_all_prop_chars(pk) || !is_all_prop_chars(pv) {
+                    return .None
+                }
+                if props.len() >= MAX_SPAWNER_PROPS {
+                    return .None
+                }
+                props.push(LeafSpawnerProp { key: move pk, value: move pv })
+                seg = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    let h: u64 = prim.id_hash_full(id)
+    .Some(LeafSpawnerSpec { block_id: move id, block_hash: h, props: move props })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_all_prop_chars(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_prop_char(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `raw` is a syntactically valid `leafSpawners` entry.
+pub fn is_valid_leaf_spawner(raw: str) -> bool {
+    parse_leaf_spawner(raw).is_some()
+}
+
+/// Compiles all valid `leaf_spawners` strings into `LeafSpawnerSpec` records.
+pub fn compile_leaf_spawners(entries: [str]) -> Vec<LeafSpawnerSpec> {
+    let out: Vec<LeafSpawnerSpec> = Vec.new<LeafSpawnerSpec>()
+    let i: u64 = 0u64
+    while i < entries.len() && out.len() < MAX_LIST_ENTRIES {
+        if parse_leaf_spawner(entries[i]) is .Some(spec) {
+            out.push(move spec)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Compiles `windless_dimensions` into a flat `Vec<u64>` of `xxh64` hashes for zero-alloc checks.
+pub fn compile_dim_hashes(dims: [str]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(dims.len())
+    let i: u64 = 0u64
+    while i < dims.len() {
+        let norm: str = normalize_identifier(dims[i])
+        if norm.len() > 0u64 {
+            out.push(prim.id_hash_full(norm))
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses a boolean config string (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`).
+pub fn parse_bool_cfg(raw: str, fallback: bool) -> bool {
+    let t: str = raw.trim()
+    if t == "true" || t == "TRUE" || t == "True" || t == "1" || t == "yes" || t == "on" {
+        true
+    } else if t == "false" || t == "FALSE" || t == "False" || t == "0" || t == "no" || t == "off" {
+        false
+    } else {
+        fallback
+    }
+}
+
+/// Tries to parse a signed base-10 `i32` without trapping.
+pub fn try_parse_i32(raw: str) -> Option<i32> {
+    let t: str = raw.trim()
+    if t.len() == 0u64 || t.len() > 16u64 {
+        return .None
+    }
+    let v: i64 = try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        .None
+    } else {
+        .Some(v.to_i32())
+    }
+}
+
+/// Parses a clamped `i32` config value, returning `fallback` when malformed.
+pub fn parse_i32_cfg(raw: str, fallback: i32, lo: i32, hi: i32) -> i32 {
+    if try_parse_i32(raw) is .Some(v) {
+        clamp_i32(v, lo, hi)
+    } else {
+        fallback
+    }
+}
+
+/// Tries to parse a finite `f32` without trapping (rejects `NaN` and `Inf`).
+pub fn try_parse_f32(raw: str) -> Option<f32> {
+    let t: str = raw.trim()
+    if t.len() == 0u64 || t.len() > 32u64 {
+        return .None
+    }
+    let d: f64 = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(d) || d < -1_000_000.0f64 || d > 1_000_000.0f64 {
+        return .None
+    }
+    let f: f32 = d.to_f32()
+    if std.f32.is_finite(f) { .Some(f) } else { .None }
+}
+
+/// Parses a clamped finite `f32` config value, returning `fallback` when malformed.
+pub fn parse_f32_cfg(raw: str, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if try_parse_f32(raw) is .Some(v) {
+        math.clamp_f32(v, lo, hi)
+    } else {
+        fallback
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sanitize_factor(v: f32, fallback: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(v) { fallback } else { math.clamp_f32(v, 0.0f32, hi) }
+}
+
+/// Formats a boolean as `"true"` or `"false"`.
+pub fn format_bool_cfg(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Formats an `i32` as decimal text.
+pub fn format_i32_cfg(v: i32) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, v.to_i64())
+    s
+}
+
+/// Formats a non-negative `f32` rounded to 2 decimal places (trimming trailing zeros, e.g. `1.8`, `0.1`, `10`).
+pub fn format_f32_2dp(v_raw: f32) -> str {
+    let v: f32 = if !std.f32.is_finite(v_raw) || v_raw < 0.0f32 { 0.0f32 } else { math.clamp_f32(v_raw, 0.0f32, 10_000.0f32) }
+    let scaled: i64 = std.f64.floor(v.to_f64() * 100.0f64 + 0.5f64).to_i64()
+    let whole: i64 = scaled / 100i64
+    let frac: i64 = scaled % 100i64
+    let s: str = ""
+    std.text.push_i64(mut s, whole)
+    if frac == 0i64 {
+        return s
+    }
+    s.push(".")
+    if (frac % 10i64) == 0i64 {
+        std.text.push_i64(mut s, frac / 10i64)
+    } else {
+        if frac < 10i64 {
+            s.push("0")
+        }
+        std.text.push_i64(mut s, frac)
+    }
+    s
+}
+
+/// Formats a list of `Identifier` strings as comma-separated text (or `"[]"` when empty).
+pub fn format_id_list_cfg(xs: [str]) -> str {
+    if xs.len() == 0u64 {
+        return EMPTY_LIST_SENTINEL
+    }
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if s.len() + xs[i].len() + 1u64 > MAX_CFG_RAW_BYTES {
+            break
+        }
+        if i > 0u64 { s.push(",") }
+        s.push(xs[i])
+        i += 1u64
+    }
+    if s.len() == 0u64 { EMPTY_LIST_SENTINEL } else { s }
+}
+
+/// Parses a comma/semicolon/newline-separated or JSON-array list of `Identifier`s (deduplicated).
+pub fn parse_id_list_cfg(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_CFG_RAW_BYTES {
+        return out
+    }
+    let a: u64 = 0u64
+    let b: u64 = n
+    while a < b && is_ascii_ws(raw.byte(a)) { a += 1u64 }
+    while b > a && is_ascii_ws(raw.byte(b - 1u64)) { b -= 1u64 }
+    if b >= a + 2u64 && raw.byte(a) == '[' && raw.byte(b - 1u64) == ']' {
+        a += 1u64
+        b -= 1u64
+    }
+    let seg: u64 = a
+    let i: u64 = a
+    while i <= b && out.len() < MAX_LIST_ENTRIES {
+        if i == b || raw.byte(i) == ',' || raw.byte(i) == ';' || raw.byte(i) == '\n' || raw.byte(i) == '\r' {
+            if slice_ascii_trimmed_unquoted(raw, seg, i) is .Some(tok) {
+                let norm: str = normalize_identifier(tok)
+                if norm.len() > 0u64 && !vec_contains_str(out.view_of(), norm) {
+                    out.push(move norm)
+                }
+            }
+            seg = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Formats `leafSpawners` as semicolon-separated text (preserving commas inside `[k=v,k2=v2]`).
+pub fn format_spawner_list_cfg(xs: [str]) -> str {
+    if xs.len() == 0u64 {
+        return EMPTY_LIST_SENTINEL
+    }
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if s.len() + xs[i].len() + 1u64 > MAX_CFG_RAW_BYTES {
+            break
+        }
+        if i > 0u64 { s.push(";") }
+        s.push(xs[i])
+        i += 1u64
+    }
+    if s.len() == 0u64 { EMPTY_LIST_SENTINEL } else { s }
+}
+
+/// Parses a bracket-aware list of `leafSpawners` entries (deduplicated, fail-closed).
+pub fn parse_spawner_list_cfg(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_CFG_RAW_BYTES {
+        return out
+    }
+    let a: u64 = 0u64
+    let b: u64 = n
+    while a < b && is_ascii_ws(raw.byte(a)) { a += 1u64 }
+    while b > a && is_ascii_ws(raw.byte(b - 1u64)) { b -= 1u64 }
+    if b == a + 2u64 && raw.byte(a) == '[' && raw.byte(a + 1u64) == ']' {
+        return out
+    }
+    let depth: i32 = 0i32
+    let seg: u64 = a
+    let i: u64 = a
+    while i <= b && out.len() < MAX_LIST_ENTRIES {
+        let is_sep: bool = if i == b {
+            true
+        } else {
+            let ch: u8 = raw.byte(i)
+            if ch == '[' { depth += 1i32 }
+            if ch == ']' && depth > 0i32 { depth -= 1i32 }
+            depth == 0i32 && (ch == ';' || ch == ',' || ch == '\n' || ch == '\r')
+        }
+        if is_sep {
+            if slice_ascii_trimmed_unquoted(raw, seg, i) is .Some(tok) {
+                if is_valid_leaf_spawner(tok) && !vec_contains_str(out.view_of(), tok) {
+                    out.push(move tok)
+                }
+            }
+            seg = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn slice_ascii_trimmed_unquoted(raw: str, start: u64, end: u64) -> Option<str> {
+    let a: u64 = start
+    let b: u64 = end
+    while a < b && is_ascii_ws(raw.byte(a)) { a += 1u64 }
+    while b > a && is_ascii_ws(raw.byte(b - 1u64)) { b -= 1u64 }
+    if b >= a + 2u64 && raw.byte(a) == '"' && raw.byte(b - 1u64) == '"' {
+        a += 1u64
+        b -= 1u64
+    }
+    if b <= a || (b - a) > MAX_ENTRY_BYTES {
+        return .None
+    }
+    let k: u64 = a
+    while k < b {
+        let ch: u8 = raw.byte(k)
+        if ch < 0x20u8 || ch >= 0x7Fu8 {
+            return .None
+        }
+        k += 1u64
+    }
+    .Some(raw[a..b].clone())
+}
+
+/// Serializes **only non-default** `leafSettings` entries (matching upstream `LeafSettingsTypeAdapter`)
+/// as `ns:path|IMPL|factor|conifer|break;...`, or `"{}"` when every entry is at default.
+pub fn format_leaf_settings_cfg(entries: [LeafSettingsEntry]) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: LeafSettingsEntry = clone_leaf_entry(entries[i])
+        if !e.is_default() {
+            let im: str = impl_name(e.particle_implementation)
+            let fac: str = format_f32_2dp(e.spawn_rate_factor)
+            let con: str = if e.is_conifer_block { "1" } else { "0" }
+            let brk: str = if e.spawn_breaking_leaves { "1" } else { "0" }
+            let rec: str = "${e.block_id}|${im}|${fac}|${con}|${brk}"
+            if s.len() + rec.len() + 1u64 > MAX_CFG_RAW_BYTES {
+                break
+            }
+            if s.len() > 0u64 { s.push(";") }
+            s.push(rec)
+        }
+        i += 1u64
+    }
+    if s.len() == 0u64 { EMPTY_MAP_SENTINEL } else { s }
+}
+
+/// Parses serialized `leafSettings` overrides (`ns:path|IMPL|factor|conifer|break;...`)
+/// and applies them onto `cfg.leaf_settings`. Malformed records are skipped without trapping.
+pub fn apply_leaf_settings_cfg(mut cfg: Config, raw: str) {
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_CFG_RAW_BYTES {
+        return
+    }
+    let t: str = raw.trim()
+    if t == EMPTY_MAP_SENTINEL || t == EMPTY_LIST_SENTINEL || t.len() == 0u64 {
+        return
+    }
+    let seg: u64 = 0u64
+    let i: u64 = 0u64
+    let tn: u64 = t.len()
+    while i <= tn {
+        if i == tn || t.byte(i) == ';' || t.byte(i) == '\n' || t.byte(i) == '\r' {
+            if slice_ascii_trimmed_unquoted(t, seg, i) is .Some(rec) {
+                let parts: Vec<str> = rec.split("|")
+                if parts.len() == 5u64 {
+                    let id: str = normalize_identifier(parts[0u64])
+                    let im_opt: Option<ParticleImplementation> = impl_from_str(parts[1u64].trim())
+                    let fac_opt: Option<f32> = try_parse_f32(parts[2u64])
+                    if id.len() > 0u64 {
+                        if im_opt is .Some(im) {
+                            if fac_opt is .Some(fac) {
+                                let con: bool = parse_bool_cfg(parts[3u64], is_conifer_default(id))
+                                let brk: bool = parse_bool_cfg(parts[4u64], true)
+                                if cfg.ensure_leaf_entry(id) is .Some(idx) {
+                                    cfg.leaf_settings[idx].particle_implementation = im
+                                    cfg.leaf_settings[idx].spawn_rate_factor = math.clamp_f32(fac, 0.0f32, MAX_LEAF_RATE_FACTOR)
+                                    cfg.leaf_settings[idx].is_conifer_block = con
+                                    cfg.leaf_settings[idx].spawn_breaking_leaves = brk
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            seg = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Validates, clamps, deduplicates, and ensures every `leafSpawners` block ID has a
+/// `LeafSettingsEntry` (matches upstream `FallingLeavesConfig.validatePostLoad`).
+pub fn sanitize_config(c: Config) -> Config {
+    let dims: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < c.windless_dimensions.len() && dims.len() < MAX_LIST_ENTRIES {
+        let norm: str = normalize_identifier(c.windless_dimensions[i])
+        if norm.len() > 0u64 && !vec_contains_str(dims.view_of(), norm) {
+            dims.push(move norm)
+        }
+        i += 1u64
+    }
+
+    let spawners: Vec<str> = Vec.new<str>()
+    let j: u64 = 0u64
+    while j < c.leaf_spawners.len() && spawners.len() < MAX_LIST_ENTRIES {
+        let t: str = c.leaf_spawners[j].trim()
+        if is_valid_leaf_spawner(t) && !vec_contains_str(spawners.view_of(), t) {
+            spawners.push(move t)
+        }
+        j += 1u64
+    }
+
+    let out: Config = Config {
+        version: CONFIG_VERSION
+        display_debug_data: c.display_debug_data
+        enabled: c.enabled
+        always_use_vanilla_particles: c.always_use_vanilla_particles
+        use_vanilla_textures: c.use_vanilla_textures
+        leaf_size: clamp_i32(c.leaf_size, MIN_LEAF_SIZE, MAX_LEAF_SIZE)
+        leaf_lifespan: clamp_i32(c.leaf_lifespan, MIN_LEAF_LIFESPAN, MAX_LEAF_LIFESPAN)
+        leaf_spawn_rate: clamp_i32(c.leaf_spawn_rate, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+        conifer_leaf_spawn_rate: clamp_i32(c.conifer_leaf_spawn_rate, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+        snowflake_spawn_rate: clamp_i32(c.snowflake_spawn_rate, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+        drop_from_player_placed_blocks: c.drop_from_player_placed_blocks
+        leaves_on_block_hit: c.leaves_on_block_hit
+        minimum_free_space_below: clamp_i32(c.minimum_free_space_below, MIN_FREE_SPACE, MAX_FREE_SPACE)
+        wind_enabled: c.wind_enabled
+        windless_dimensions: move dims
+        leaf_settings: Vec.with_capacity<LeafSettingsEntry>(c.leaf_settings.len() + 16u64)
+        leaf_spawners: move spawners
+        fall_spawn_rate_factor: sanitize_factor(c.fall_spawn_rate_factor, DEFAULT_FALL_FACTOR, MAX_GLOBAL_FACTOR)
+        winter_spawn_rate_factor: sanitize_factor(c.winter_spawn_rate_factor, DEFAULT_WINTER_FACTOR, MAX_GLOBAL_FACTOR)
+        starting_spawn_radius: clamp_i32(c.starting_spawn_radius, MIN_STARTING_RADIUS, MAX_STARTING_RADIUS)
+        decay_spawn_rate_factor: sanitize_factor(c.decay_spawn_rate_factor, DEFAULT_DECAY_FACTOR, MAX_GLOBAL_FACTOR)
+        max_decay_leaves: clamp_i32(c.max_decay_leaves, MIN_MAX_DECAY_LEAVES, MAX_MAX_DECAY_LEAVES)
+        register_particles: c.register_particles
+    }
+
+    let k: u64 = 0u64
+    while k < c.leaf_settings.len() {
+        let norm: str = normalize_identifier(c.leaf_settings[k].block_id)
+        if norm.len() > 0u64 {
+            if out.ensure_leaf_entry(norm) is .Some(idx) {
+                out.leaf_settings[idx].particle_implementation = c.leaf_settings[k].particle_implementation
+                out.leaf_settings[idx].spawn_rate_factor = sanitize_factor(
+                    c.leaf_settings[k].spawn_rate_factor,
+                    default_spawn_rate_factor(out.leaf_settings[idx].block_id),
+                    MAX_LEAF_RATE_FACTOR,
+                )
+                out.leaf_settings[idx].is_conifer_block = c.leaf_settings[k].is_conifer_block
+                out.leaf_settings[idx].spawn_breaking_leaves = c.leaf_settings[k].spawn_breaking_leaves
+            }
+        }
+        k += 1u64
+    }
+
+    // Ensure all 14 vanilla leaves and every configured leafSpawner ID have an entry.
+    let vids: Vec<str> = vanilla_leaf_ids()
+    let vi: u64 = 0u64
+    while vi < vids.len() {
+        let _e: Option<u64> = out.ensure_leaf_entry(vids[vi])
+        vi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < out.leaf_spawners.len() {
+        if parse_leaf_spawner(out.leaf_spawners[si]) is .Some(spec) {
+            let _e: Option<u64> = out.ensure_leaf_entry(spec.block_id)
+        }
+        si += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Upstream JSON (v0 / v1 / v2) encoder & fail-closed migration parser
+// ---------------------------------------------------------------------------
+
+priv fn json_skip_ws(s: str, pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < s.len() && is_ascii_ws(s.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn json_find_top_field(s: str, key: str) -> Option<u64> {
+    let n: u64 = s.len()
+    let i: u64 = json_skip_ws(s, 0u64)
+    if i >= n || s.byte(i) != '{' { return .None }
+    i += 1u64
+    let depth: i32 = 1i32
+    while i < n && depth > 0i32 {
+        i = json_skip_ws(s, i)
+        if i >= n { break }
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            let ks: u64 = i + 1u64
+            let ke: u64 = json_scan_string_end(s, ks)
+            if ke >= n { return .None }
+            let next: u64 = json_skip_ws(s, ke + 1u64)
+            if depth == 1i32 && next < n && s.byte(next) == ':' && (ke - ks) == key.len() {
+                if bytes_match_str(s, ks, key) {
+                    return .Some(json_skip_ws(s, next + 1u64))
+                }
+            }
+            i = ke + 1u64
+        } else if b == '{' || b == '[' {
+            depth += 1i32
+            i += 1u64
+        } else if b == '}' || b == ']' {
+            depth -= 1i32
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bytes_match_str(s: str, off: u64, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < key.len() {
+        if s.byte(off + i) != key.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn json_scan_string_end(s: str, start: u64) -> u64 {
+    let i: u64 = start
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '\\' {
+            i += 2u64
+        } else if b == '"' {
+            return i
+        } else {
+            i += 1u64
+        }
+    }
+    n
+}
+
+priv fn json_read_atom(s: str, pos: u64) -> Option<str> {
+    let n: u64 = s.len()
+    let i: u64 = pos
+    if i >= n { return .None }
+    if s.byte(i) == '"' {
+        let end: u64 = json_scan_string_end(s, i + 1u64)
+        if end >= n { return .None }
+        return slice_ascii_trimmed_unquoted(s, i + 1u64, end)
+    }
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == ',' || b == '}' || b == ']' || is_ascii_ws(b) { break }
+        if b < 0x20u8 || b >= 0x7Fu8 { return .None }
+        i += 1u64
+    }
+    if i == pos || (i - pos) > 64u64 { return .None }
+    .Some(s[pos..i].clone())
+}
+
+priv fn json_read_str_array(s: str, pos: u64) -> Option<Vec<str>> {
+    let n: u64 = s.len()
+    if pos >= n || s.byte(pos) != '[' { return .None }
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = pos + 1u64
+    while i < n && out.len() < MAX_LIST_ENTRIES {
+        i = json_skip_ws(s, i)
+        if i >= n { return .None }
+        let b: u8 = s.byte(i)
+        if b == ']' { return .Some(move out) }
+        if b == ',' { i += 1u64; continue }
+        if b != '"' { return .None }
+        let end: u64 = json_scan_string_end(s, i + 1u64)
+        if end >= n { return .None }
+        if slice_ascii_trimmed_unquoted(s, i + 1u64, end) is .Some(tok) {
+            out.push(move tok)
+        }
+        i = end + 1u64
+    }
+    .Some(move out)
+}
+
+priv fn json_slice_object(s: str, pos: u64) -> Option<(u64, u64)> {
+    let n: u64 = s.len()
+    if pos >= n || s.byte(pos) != '{' { return .None }
+    let i: u64 = pos + 1u64
+    let depth: i32 = 1i32
+    while i < n && depth > 0i32 {
+        let b: u8 = s.byte(i)
+        if b == '"' {
+            let end: u64 = json_scan_string_end(s, i + 1u64)
+            if end >= n { return .None }
+            i = end + 1u64
+        } else if b == '{' {
+            depth += 1i32
+            i += 1u64
+        } else if b == '}' {
+            depth -= 1i32
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if depth == 0i32 { .Some((pos, i)) } else { .None }
+}
+
+priv fn json_bool(s: str, key: str, fb: bool) -> bool {
+    if json_find_top_field(s, key) is .Some(p) {
+        if json_read_atom(s, p) is .Some(a) {
+            return parse_bool_cfg(a, fb)
+        }
+    }
+    fb
+}
+
+priv fn json_i32(s: str, key: str, fb: i32, lo: i32, hi: i32) -> i32 {
+    if json_find_top_field(s, key) is .Some(p) {
+        if json_read_atom(s, p) is .Some(a) {
+            return parse_i32_cfg(a, fb, lo, hi)
+        }
+    }
+    fb
+}
+
+priv fn json_f32(s: str, key: str, fb: f32, lo: f32, hi: f32) -> f32 {
+    if json_find_top_field(s, key) is .Some(p) {
+        if json_read_atom(s, p) is .Some(a) {
+            return parse_f32_cfg(a, fb, lo, hi)
+        }
+    }
+    fb
+}
+
+priv fn json_apply_leaf_settings(mut cfg: Config, s: str, pos: u64, is_v2: bool) {
+    let .Some((os, oe)) = json_slice_object(s, pos) else { return }
+    let i: u64 = os + 1u64
+    while i < oe {
+        i = json_skip_ws(s, i)
+        if i >= oe || s.byte(i) == '}' { break }
+        if s.byte(i) == ',' { i += 1u64; continue }
+        if s.byte(i) != '"' { break }
+        let ke: u64 = json_scan_string_end(s, i + 1u64)
+        if ke >= oe { break }
+        let key_opt: Option<str> = slice_ascii_trimmed_unquoted(s, i + 1u64, ke)
+        let col: u64 = json_skip_ws(s, ke + 1u64)
+        if col >= oe || s.byte(col) != ':' { break }
+        let vp: u64 = json_skip_ws(s, col + 1u64)
+        let .Some((vs, ve)) = json_slice_object(s, vp) else { break }
+        if key_opt is .Some(raw_id) {
+            let id: str = normalize_identifier(raw_id)
+            if id.len() > 0u64 && s.is_char_boundary(vs) && s.is_char_boundary(ve) {
+                let sub: str = s[vs..ve].clone()
+                if cfg.ensure_leaf_entry(id) is .Some(idx) {
+                    let cur_con: bool = cfg.leaf_settings[idx].is_conifer_block
+                    let cur_brk: bool = cfg.leaf_settings[idx].spawn_breaking_leaves
+                    cfg.leaf_settings[idx].is_conifer_block = json_bool(sub, "isConiferBlock", cur_con)
+                    cfg.leaf_settings[idx].spawn_breaking_leaves = json_bool(sub, "spawnBreakingLeaves", cur_brk)
+                    if is_v2 {
+                        let cur_fac: f32 = cfg.leaf_settings[idx].spawn_rate_factor
+                        cfg.leaf_settings[idx].spawn_rate_factor = json_f32(sub, "spawnRateFactor", cur_fac, 0.0f32, MAX_LEAF_RATE_FACTOR)
+                        if json_find_top_field(sub, "particleImplementation") is .Some(ip) {
+                            if json_read_atom(sub, ip) is .Some(ia) {
+                                if impl_from_str(ia) is .Some(im) {
+                                    cfg.leaf_settings[idx].particle_implementation = im
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = ve
+    }
+}
+
+/// Parses an upstream `fallingleaves.json` (v0 or v1) or `fallingleaves2.json` (v2)
+/// string into a sanitized v2 `Config`, performing exact upstream `v0 -> v1 -> v2`
+/// migration (v1 -> v2 drops old spawn rates while preserving all other fields, and
+/// empty/null/malformed JSON returns `Config.defaults()` matching `GsonConfigSerializerMixin`).
+pub fn parse_config_json(raw: str) -> Config {
+    if raw.len() == 0u64 || raw.len() > MAX_JSON_BYTES {
+        return Config.defaults()
+    }
+    let start: u64 = json_skip_ws(raw, 0u64)
+    if start >= raw.len() || raw.byte(start) != '{' {
+        return Config.defaults()
+    }
+    let cfg: Config = Config.defaults()
+    // Upstream v0 omitted `version` (defaults to 0 in `FallingLeavesConfigV0`).
+    let ver: i32 = json_i32(raw, "version", 0i32, 0i32, 2i32)
+
+    if ver == 0i32 {
+        // v0 -> v1 -> v2: `leafSize` was a double (default 0.10 -> 5), `leafLifespan` kept,
+        // `coniferLeafIds` sets `isConiferBlock = true`, spawn rates are dropped by v1 -> v2.
+        let sz_f: f32 = json_f32(raw, "leafSize", 0.10f32, 0.02f32, 0.20f32)
+        cfg.leaf_size = clamp_i32(std.f64.floor(sz_f.to_f64() * 50.0f64 + 0.0001f64).to_i32(), MIN_LEAF_SIZE, MAX_LEAF_SIZE)
+        cfg.leaf_lifespan = json_i32(raw, "leafLifespan", DEFAULT_LEAF_LIFESPAN, MIN_LEAF_LIFESPAN, MAX_LEAF_LIFESPAN)
+        if json_find_top_field(raw, "coniferLeafIds") is .Some(cp) {
+            if json_read_str_array(raw, cp) is .Some(cids) {
+                let i: u64 = 0u64
+                while i < cids.len() {
+                    let id: str = normalize_identifier(cids[i])
+                    if id.len() > 0u64 {
+                        if cfg.ensure_leaf_entry(id) is .Some(idx) {
+                            cfg.leaf_settings[idx].is_conifer_block = true
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        return sanitize_config(cfg)
+    }
+
+    let is_v2: bool = ver >= 2i32
+    cfg.display_debug_data = json_bool(raw, "displayDebugData", false)
+    cfg.enabled = json_bool(raw, "enabled", true)
+    cfg.leaf_size = json_i32(raw, "leafSize", DEFAULT_LEAF_SIZE, MIN_LEAF_SIZE, MAX_LEAF_SIZE)
+    cfg.leaf_lifespan = json_i32(raw, "leafLifespan", DEFAULT_LEAF_LIFESPAN, MIN_LEAF_LIFESPAN, MAX_LEAF_LIFESPAN)
+    if is_v2 {
+        cfg.always_use_vanilla_particles = json_bool(raw, "alwaysUseVanillaParticles", false)
+        cfg.use_vanilla_textures = json_bool(raw, "useVanillaTextures", false)
+        cfg.leaf_spawn_rate = json_i32(raw, "leafSpawnRate", DEFAULT_LEAF_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+        cfg.conifer_leaf_spawn_rate = json_i32(raw, "coniferLeafSpawnRate", DEFAULT_CONIFER_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+        cfg.snowflake_spawn_rate = json_i32(raw, "snowflakeSpawnRate", DEFAULT_SNOWFLAKE_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+    }
+    cfg.drop_from_player_placed_blocks = json_bool(raw, "dropFromPlayerPlacedBlocks", true)
+    cfg.leaves_on_block_hit = json_bool(raw, "leavesOnBlockHit", true)
+    cfg.minimum_free_space_below = json_i32(raw, "minimumFreeSpaceBelow", DEFAULT_FREE_SPACE, MIN_FREE_SPACE, MAX_FREE_SPACE)
+    cfg.wind_enabled = json_bool(raw, "windEnabled", true)
+    if json_find_top_field(raw, "windlessDimensions") is .Some(wp) {
+        if json_read_str_array(raw, wp) is .Some(dims) {
+            cfg.windless_dimensions = move dims
+        }
+    }
+    if json_find_top_field(raw, "leafSettings") is .Some(lp) {
+        json_apply_leaf_settings(mut cfg, raw, lp, is_v2)
+    }
+    if json_find_top_field(raw, "leafSpawners") is .Some(sp) {
+        if json_read_str_array(raw, sp) is .Some(sps) {
+            cfg.leaf_spawners = move sps
+        }
+    }
+    cfg.fall_spawn_rate_factor = json_f32(raw, "fallSpawnRateFactor", DEFAULT_FALL_FACTOR, 0.0f32, MAX_GLOBAL_FACTOR)
+    cfg.winter_spawn_rate_factor = json_f32(raw, "winterSpawnRateFactor", DEFAULT_WINTER_FACTOR, 0.0f32, MAX_GLOBAL_FACTOR)
+    cfg.starting_spawn_radius = json_i32(raw, "startingSpawnRadius", DEFAULT_STARTING_RADIUS, MIN_STARTING_RADIUS, MAX_STARTING_RADIUS)
+    cfg.decay_spawn_rate_factor = json_f32(raw, "decaySpawnRateFactor", DEFAULT_DECAY_FACTOR, 0.0f32, MAX_GLOBAL_FACTOR)
+    cfg.max_decay_leaves = json_i32(raw, "maxDecayLeaves", DEFAULT_MAX_DECAY_LEAVES, MIN_MAX_DECAY_LEAVES, MAX_MAX_DECAY_LEAVES)
+    cfg.register_particles = json_bool(raw, "registerParticles", true)
+    sanitize_config(cfg)
+}
+
+/// Encodes `cfg` as compact upstream-compatible `fallingleaves2.json` (v2),
+/// omitting default `leafSettings` entries per `LeafSettingsTypeAdapter`.
+pub fn encode_config_json(cfg: Config) -> str {
+    let s: Config = sanitize_config(cfg)
+    let out: str = "{\"version\":2"
+    out.push(",\"displayDebugData\":"); out.push(format_bool_cfg(s.display_debug_data))
+    out.push(",\"enabled\":"); out.push(format_bool_cfg(s.enabled))
+    out.push(",\"alwaysUseVanillaParticles\":"); out.push(format_bool_cfg(s.always_use_vanilla_particles))
+    out.push(",\"useVanillaTextures\":"); out.push(format_bool_cfg(s.use_vanilla_textures))
+    out.push(",\"leafSize\":"); out.push(format_i32_cfg(s.leaf_size))
+    out.push(",\"leafLifespan\":"); out.push(format_i32_cfg(s.leaf_lifespan))
+    out.push(",\"leafSpawnRate\":"); out.push(format_i32_cfg(s.leaf_spawn_rate))
+    out.push(",\"coniferLeafSpawnRate\":"); out.push(format_i32_cfg(s.conifer_leaf_spawn_rate))
+    out.push(",\"snowflakeSpawnRate\":"); out.push(format_i32_cfg(s.snowflake_spawn_rate))
+    out.push(",\"dropFromPlayerPlacedBlocks\":"); out.push(format_bool_cfg(s.drop_from_player_placed_blocks))
+    out.push(",\"leavesOnBlockHit\":"); out.push(format_bool_cfg(s.leaves_on_block_hit))
+    out.push(",\"minimumFreeSpaceBelow\":"); out.push(format_i32_cfg(s.minimum_free_space_below))
+    out.push(",\"windEnabled\":"); out.push(format_bool_cfg(s.wind_enabled))
+    out.push(",\"windlessDimensions\":[")
+    let i: u64 = 0u64
+    while i < s.windless_dimensions.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("\""); out.push(s.windless_dimensions[i]); out.push("\"")
+        i += 1u64
+    }
+    out.push("],\"leafSettings\":{")
+    let wrote: bool = false
+    let j: u64 = 0u64
+    while j < s.leaf_settings.len() {
+        if !s.leaf_settings[j].is_default() {
+            if wrote { out.push(",") }
+            wrote = true
+            out.push("\""); out.push(s.leaf_settings[j].block_id); out.push("\":{\"particleImplementation\":\"")
+            out.push(impl_name(s.leaf_settings[j].particle_implementation))
+            out.push("\",\"spawnRateFactor\":"); out.push(format_f32_2dp(s.leaf_settings[j].spawn_rate_factor))
+            out.push(",\"isConiferBlock\":"); out.push(format_bool_cfg(s.leaf_settings[j].is_conifer_block))
+            out.push(",\"spawnBreakingLeaves\":"); out.push(format_bool_cfg(s.leaf_settings[j].spawn_breaking_leaves))
+            out.push("}")
+        }
+        j += 1u64
+    }
+    out.push("},\"leafSpawners\":[")
+    let k: u64 = 0u64
+    while k < s.leaf_spawners.len() {
+        if k > 0u64 { out.push(",") }
+        out.push("\""); out.push(s.leaf_spawners[k]); out.push("\"")
+        k += 1u64
+    }
+    out.push("],\"fallSpawnRateFactor\":"); out.push(format_f32_2dp(s.fall_spawn_rate_factor))
+    out.push(",\"winterSpawnRateFactor\":"); out.push(format_f32_2dp(s.winter_spawn_rate_factor))
+    out.push(",\"startingSpawnRadius\":"); out.push(format_i32_cfg(s.starting_spawn_radius))
+    out.push(",\"decaySpawnRateFactor\":"); out.push(format_f32_2dp(s.decay_spawn_rate_factor))
+    out.push(",\"maxDecayLeaves\":"); out.push(format_i32_cfg(s.max_decay_leaves))
+    out.push(",\"registerParticles\":"); out.push(format_bool_cfg(s.register_particles))
+    out.push("}")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `.bcfg` persistence & host metadata helpers
+// ---------------------------------------------------------------------------
+
+/// Loads configuration from `config/fallingleaves.bcfg` via `marrow.Save.cfg_get`,
+/// falling back cleanly to upstream defaults for missing or malformed entries.
+pub fn load_config() -> Config needs { marrow.Save } {
+    let cfg: Config = Config.defaults()
+    cfg.display_debug_data = parse_bool_cfg(marrow.Save.cfg_get(CFG_DISPLAY_DEBUG, "false"), false)
+    cfg.enabled = parse_bool_cfg(marrow.Save.cfg_get(CFG_ENABLED, "true"), true)
+    cfg.always_use_vanilla_particles = parse_bool_cfg(marrow.Save.cfg_get(CFG_ALWAYS_VANILLA, "false"), false)
+    cfg.use_vanilla_textures = parse_bool_cfg(marrow.Save.cfg_get(CFG_USE_VANILLA_TEXTURES, "false"), false)
+    cfg.leaf_size = parse_i32_cfg(marrow.Save.cfg_get(CFG_LEAF_SIZE, "5"), DEFAULT_LEAF_SIZE, MIN_LEAF_SIZE, MAX_LEAF_SIZE)
+    cfg.leaf_lifespan = parse_i32_cfg(marrow.Save.cfg_get(CFG_LEAF_LIFESPAN, "200"), DEFAULT_LEAF_LIFESPAN, MIN_LEAF_LIFESPAN, MAX_LEAF_LIFESPAN)
+    cfg.leaf_spawn_rate = parse_i32_cfg(marrow.Save.cfg_get(CFG_LEAF_SPAWN_RATE, "20"), DEFAULT_LEAF_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+    cfg.conifer_leaf_spawn_rate = parse_i32_cfg(marrow.Save.cfg_get(CFG_CONIFER_SPAWN_RATE, "0"), DEFAULT_CONIFER_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+    cfg.snowflake_spawn_rate = parse_i32_cfg(marrow.Save.cfg_get(CFG_SNOWFLAKE_SPAWN_RATE, "30"), DEFAULT_SNOWFLAKE_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE)
+    cfg.drop_from_player_placed_blocks = parse_bool_cfg(marrow.Save.cfg_get(CFG_DROP_PLAYER_PLACED, "true"), true)
+    cfg.leaves_on_block_hit = parse_bool_cfg(marrow.Save.cfg_get(CFG_LEAVES_ON_HIT, "true"), true)
+    cfg.minimum_free_space_below = parse_i32_cfg(marrow.Save.cfg_get(CFG_MIN_FREE_SPACE, "1"), DEFAULT_FREE_SPACE, MIN_FREE_SPACE, MAX_FREE_SPACE)
+    cfg.wind_enabled = parse_bool_cfg(marrow.Save.cfg_get(CFG_WIND_ENABLED, "true"), true)
+
+    let raw_dims: str = marrow.Save.cfg_get(CFG_WINDLESS_DIMS, UNSET_SENTINEL)
+    if raw_dims != UNSET_SENTINEL {
+        let td: str = raw_dims.trim()
+        if td == EMPTY_LIST_SENTINEL {
+            cfg.windless_dimensions = Vec.new<str>()
+        } else if td.len() > 0u64 && td.len() <= MAX_CFG_RAW_BYTES {
+            cfg.windless_dimensions = parse_id_list_cfg(td)
+        }
+    }
+
+    let raw_sp: str = marrow.Save.cfg_get(CFG_LEAF_SPAWNERS, UNSET_SENTINEL)
+    if raw_sp != UNSET_SENTINEL {
+        let ts: str = raw_sp.trim()
+        if ts == EMPTY_LIST_SENTINEL {
+            cfg.leaf_spawners = Vec.new<str>()
+        } else if ts.len() > 0u64 && ts.len() <= MAX_CFG_RAW_BYTES {
+            cfg.leaf_spawners = parse_spawner_list_cfg(ts)
+        }
+    }
+
+    let raw_ls: str = marrow.Save.cfg_get(CFG_LEAF_SETTINGS, UNSET_SENTINEL)
+    if raw_ls != UNSET_SENTINEL {
+        apply_leaf_settings_cfg(mut cfg, raw_ls)
+    }
+
+    cfg.fall_spawn_rate_factor = parse_f32_cfg(marrow.Save.cfg_get(CFG_FALL_FACTOR, "1.8"), DEFAULT_FALL_FACTOR, 0.0f32, MAX_GLOBAL_FACTOR)
+    cfg.winter_spawn_rate_factor = parse_f32_cfg(marrow.Save.cfg_get(CFG_WINTER_FACTOR, "0.1"), DEFAULT_WINTER_FACTOR, 0.0f32, MAX_GLOBAL_FACTOR)
+    cfg.starting_spawn_radius = parse_i32_cfg(marrow.Save.cfg_get(CFG_STARTING_RADIUS, "0"), DEFAULT_STARTING_RADIUS, MIN_STARTING_RADIUS, MAX_STARTING_RADIUS)
+    cfg.decay_spawn_rate_factor = parse_f32_cfg(marrow.Save.cfg_get(CFG_DECAY_FACTOR, "2.6"), DEFAULT_DECAY_FACTOR, 0.0f32, MAX_GLOBAL_FACTOR)
+    cfg.max_decay_leaves = parse_i32_cfg(marrow.Save.cfg_get(CFG_MAX_DECAY_LEAVES, "9"), DEFAULT_MAX_DECAY_LEAVES, MIN_MAX_DECAY_LEAVES, MAX_MAX_DECAY_LEAVES)
+    cfg.register_particles = parse_bool_cfg(marrow.Save.cfg_get(CFG_REGISTER_PARTICLES, "true"), true)
+    sanitize_config(cfg)
+}
+
+/// Persists sanitized `cfg` to `config/fallingleaves.bcfg` via `marrow.Save.cfg_set`.
+pub fn save_config(cfg: Config) needs { marrow.Save } {
+    let s: Config = sanitize_config(cfg)
+    marrow.Save.cfg_set(CFG_VERSION, format_i32_cfg(CONFIG_VERSION))
+    marrow.Save.cfg_set(CFG_DISPLAY_DEBUG, format_bool_cfg(s.display_debug_data))
+    marrow.Save.cfg_set(CFG_ENABLED, format_bool_cfg(s.enabled))
+    marrow.Save.cfg_set(CFG_ALWAYS_VANILLA, format_bool_cfg(s.always_use_vanilla_particles))
+    marrow.Save.cfg_set(CFG_USE_VANILLA_TEXTURES, format_bool_cfg(s.use_vanilla_textures))
+    marrow.Save.cfg_set(CFG_LEAF_SIZE, format_i32_cfg(s.leaf_size))
+    marrow.Save.cfg_set(CFG_LEAF_LIFESPAN, format_i32_cfg(s.leaf_lifespan))
+    marrow.Save.cfg_set(CFG_LEAF_SPAWN_RATE, format_i32_cfg(s.leaf_spawn_rate))
+    marrow.Save.cfg_set(CFG_CONIFER_SPAWN_RATE, format_i32_cfg(s.conifer_leaf_spawn_rate))
+    marrow.Save.cfg_set(CFG_SNOWFLAKE_SPAWN_RATE, format_i32_cfg(s.snowflake_spawn_rate))
+    marrow.Save.cfg_set(CFG_DROP_PLAYER_PLACED, format_bool_cfg(s.drop_from_player_placed_blocks))
+    marrow.Save.cfg_set(CFG_LEAVES_ON_HIT, format_bool_cfg(s.leaves_on_block_hit))
+    marrow.Save.cfg_set(CFG_MIN_FREE_SPACE, format_i32_cfg(s.minimum_free_space_below))
+    marrow.Save.cfg_set(CFG_WIND_ENABLED, format_bool_cfg(s.wind_enabled))
+    marrow.Save.cfg_set(CFG_WINDLESS_DIMS, format_id_list_cfg(s.windless_dimensions.view_of()))
+    marrow.Save.cfg_set(CFG_LEAF_SETTINGS, format_leaf_settings_cfg(s.leaf_settings.view_of()))
+    marrow.Save.cfg_set(CFG_LEAF_SPAWNERS, format_spawner_list_cfg(s.leaf_spawners.view_of()))
+    marrow.Save.cfg_set(CFG_FALL_FACTOR, format_f32_2dp(s.fall_spawn_rate_factor))
+    marrow.Save.cfg_set(CFG_WINTER_FACTOR, format_f32_2dp(s.winter_spawn_rate_factor))
+    marrow.Save.cfg_set(CFG_STARTING_RADIUS, format_i32_cfg(s.starting_spawn_radius))
+    marrow.Save.cfg_set(CFG_DECAY_FACTOR, format_f32_2dp(s.decay_spawn_rate_factor))
+    marrow.Save.cfg_set(CFG_MAX_DECAY_LEAVES, format_i32_cfg(s.max_decay_leaves))
+    marrow.Save.cfg_set(CFG_REGISTER_PARTICLES, format_bool_cfg(s.register_particles))
+}
+
+/// Reads a boolean host-published config flag (such as `ui.mc_pause_screen` or `ui.high_contrast`).
+pub fn read_host_flag(key: str) -> bool needs { marrow.Core } {
+    parse_bool_cfg(marrow.Core.cfg_get_str(key, "0"), false)
+}
+
+/// Looks up `key` in the active Minecraft/mod locale via `marrow.Assets.localize`,
+/// returning `fallback` when absent or invalid UTF-8.
+pub fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 512] = [0u8; 512]
+    let kh: u64 = prim.id_hash_full(key)
+    let n: u32 = marrow.Assets.localize(kh, mut buf)
+    if n == 0u32 || n > 512u32 {
+        return fallback.clone()
+    }
+    try {
+        std.text.from_utf8_slice(buf[0u64..n.to_u64()])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+/// Resolves the display name of the mod owning `ns` via `Core.mod_name_for_namespace`
+/// (matching upstream `LeafSettingsGuiProvider.getModName`).
+pub fn mod_name_for_ns(ns: str) -> str needs { marrow.Core } {
+    if ns == "minecraft" {
+        return "Minecraft"
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.Core.mod_name_for_namespace(ns, mut buf)
+    if n <= 0i64 || n > 128i64 {
+        return ns.clone()
+    }
+    try {
+        std.text.from_utf8_slice(buf[0u64..n.to_u64()])?
+    } catch {
+        std.Malformed { .. } => ns.clone(),
+    }
+}
+
+/// Returns the namespace portion of a canonical `"ns:path"` identifier.
+pub fn identifier_namespace(id: str) -> str {
+    let colon: u64 = try {
+        id.find(":")?
+    } catch {
+        NotFound { .. } => return "minecraft",
+    }
+    id[0u64..colon].clone()
+}
+
+/// Returns the standard vanilla block translation key `"block.<ns>.<path>"` (with `/` -> `.`).
+pub fn block_description_key(id: str) -> str {
+    let colon: u64 = try {
+        id.find(":")?
+    } catch {
+        NotFound { .. } => return id.clone(),
+    }
+    let ns: str = id[0u64..colon].clone()
+    let raw_path: str = id[(colon + 1u64)..id.len()].clone()
+    let path: str = raw_path.replace("/", ".")
+    "block.${ns}.${path}"
+}

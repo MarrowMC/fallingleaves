@@ -1,0 +1,20 @@
+namespace fallingleaves
+
+// Unofficial Marrow port of Fourmisain/fallingleaves (v2.0.9, MIT) in Blood
+// for standalone vanilla Minecraft 26.4.1.
+//
+// Pure client-side (`side: .Client`) ambient falling-leaf, conifer-needle,
+// cherry-petal, and snowflake particle mod. Zero `CAP_WORLD_WRITE`.
+// Not made by, endorsed by, or affiliated with Fourmisain, BrekiTomasson,
+// or RandomMcSomethin.
+
+/// Marrow mod ID and Blood package name.
+pub const MOD_ID: str = "fallingleaves"
+/// Minecraft resource namespace (matches upstream `FallingLeavesClient.MOD_ID`).
+pub const RESOURCE_NS: str = "fallingleaves"
+/// Port package version.
+pub const MOD_VERSION: str = "0.0.1"
+/// Pinned upstream Falling Leaves release tag.
+pub const UPSTREAM_VERSION: str = "2.0.9"
+/// Pinned upstream Falling Leaves commit SHA on branch `26.4`.
+pub const UPSTREAM_COMMIT: str = "7b629fd58248ba64f52a75be9302de836036fe6d"

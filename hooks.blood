@@ -1,0 +1,782 @@
+namespace fallingleaves
+
+// Marrow client lifecycle, tick, 3D VFX render, 2D config-screen, screen-lifecycle
+// (`SCREEN_EVENT_OPEN_CONFIG` for Mod Menu), and Brigadier `/fallingleaves` command hooks.
+
+/// Boolean option targeted by `/fallingleaves toggle <option>`.
+@derive(Copy, Eq)
+pub enum ToggleOption {
+    /// `enabled`.
+    Enabled
+    /// `windEnabled`.
+    Wind
+    /// `alwaysUseVanillaParticles`.
+    Vanilla
+    /// `useVanillaTextures`.
+    VanillaTextures
+    /// `dropFromPlayerPlacedBlocks`.
+    PlayerPlaced
+    /// `leavesOnBlockHit`.
+    BlockHit
+    /// `displayDebugData`.
+    Debug
+}
+
+/// Integer option targeted by `/fallingleaves set <option> <value>`.
+@derive(Copy, Eq)
+pub enum IntOption {
+    /// `leafSize` (`1..=10`).
+    LeafSize
+    /// `leafLifespan` (`100..=600`).
+    LeafLifespan
+    /// `leafSpawnRate` (`0..=40`).
+    LeafSpawnRate
+    /// `coniferLeafSpawnRate` (`0..=40`).
+    ConiferLeafSpawnRate
+    /// `snowflakeSpawnRate` (`0..=40`).
+    SnowflakeSpawnRate
+    /// `minimumFreeSpaceBelow` (`1..=20`).
+    MinimumFreeSpaceBelow
+    /// `startingSpawnRadius` (`0..=23`).
+    StartingSpawnRadius
+    /// `maxDecayLeaves` (`0..=30`).
+    MaxDecayLeaves
+}
+
+/// Parsed client-side `/fallingleaves` command.
+pub enum ClientCommand {
+    /// Not a `/fallingleaves` command (pass through to vanilla/server).
+    Ignore
+    /// Open the native config screen (`/fallingleaves` or `/fallingleaves config`).
+    OpenConfig
+    /// Reload `config/fallingleaves.bcfg`.
+    ReloadConfig
+    /// Reset config to upstream `2.0.9` defaults and save.
+    ResetConfig
+    /// Print live pool, wind, atlas, and config status.
+    Status
+    /// Print live `BlockAppearance` + `BiomeTint` resolved RGB for the 14 vanilla leaves.
+    Colors
+    /// Toggle a boolean option and save.
+    Toggle(ToggleOption)
+    /// Set an integer option (clamped to valid range) and save.
+    SetInt(IntOption, i32)
+    /// Set a leaf block's `ParticleImplementation` and save.
+    SetLeafImpl(str, ParticleImplementation)
+    /// Add a `leafSpawners` blockstate entry and save.
+    AddSpawner(str)
+    /// Remove a `leafSpawners` blockstate entry and save.
+    RemoveSpawner(str)
+    /// Invalid or unknown `/fallingleaves` usage (prints local help).
+    Help
+}
+
+priv fn parse_toggle_opt(s: str) -> Option<ToggleOption> {
+    if s == "enabled" { .Some(.Enabled) }
+    else if s == "wind" || s == "windEnabled" { .Some(.Wind) }
+    else if s == "vanilla" || s == "alwaysUseVanillaParticles" { .Some(.Vanilla) }
+    else if s == "vanillaTextures" || s == "useVanillaTextures" { .Some(.VanillaTextures) }
+    else if s == "playerPlaced" || s == "dropFromPlayerPlacedBlocks" { .Some(.PlayerPlaced) }
+    else if s == "blockHit" || s == "leavesOnBlockHit" { .Some(.BlockHit) }
+    else if s == "debug" || s == "displayDebugData" { .Some(.Debug) }
+    else { .None }
+}
+
+priv fn parse_int_opt(s: str) -> Option<IntOption> {
+    if s == "leafSize" { .Some(.LeafSize) }
+    else if s == "leafLifespan" { .Some(.LeafLifespan) }
+    else if s == "leafSpawnRate" { .Some(.LeafSpawnRate) }
+    else if s == "coniferLeafSpawnRate" { .Some(.ConiferLeafSpawnRate) }
+    else if s == "snowflakeSpawnRate" { .Some(.SnowflakeSpawnRate) }
+    else if s == "minimumFreeSpaceBelow" { .Some(.MinimumFreeSpaceBelow) }
+    else if s == "startingSpawnRadius" { .Some(.StartingSpawnRadius) }
+    else if s == "maxDecayLeaves" { .Some(.MaxDecayLeaves) }
+    else { .None }
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let raw: Vec<str> = s.split(" ")
+    let out: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let t: str = raw[i].trim()
+        if t.len() > 0u64 {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Parses a client command string (with or without a leading `/`).
+pub fn parse_client_command(raw: str) -> ClientCommand {
+    if raw.len() > 512u64 {
+        return .Ignore
+    }
+    let t: str = raw.trim()
+    let body: str = if t.starts_with("/") {
+        t[1u64..t.len()].trim()
+    } else {
+        t
+    }
+    if body == "fallingleaves" || body == "fallingleaves config" {
+        return .OpenConfig
+    }
+    if !body.starts_with("fallingleaves ") {
+        return .Ignore
+    }
+    if body == "fallingleaves reload" { return .ReloadConfig }
+    if body == "fallingleaves reset" { return .ResetConfig }
+    if body == "fallingleaves status" { return .Status }
+    if body == "fallingleaves colors" { return .Colors }
+    if body.starts_with("fallingleaves spawner add ") {
+        let arg: str = body[26u64..body.len()].trim()
+        return if is_valid_leaf_spawner(arg) { .AddSpawner(move arg) } else { .Help }
+    }
+    if body.starts_with("fallingleaves spawner remove ") {
+        let arg: str = body[29u64..body.len()].trim()
+        return if arg.len() > 0u64 { .RemoveSpawner(move arg) } else { .Help }
+    }
+    let words: Vec<str> = split_words(body)
+    if words.len() == 3u64 && words[1u64] == "toggle" {
+        if parse_toggle_opt(words[2u64]) is .Some(opt) {
+            return .Toggle(opt)
+        }
+        return .Help
+    }
+    if words.len() == 4u64 && words[1u64] == "set" {
+        if parse_int_opt(words[2u64]) is .Some(opt) {
+            if try_parse_i32(words[3u64]) is .Some(v) {
+                return .SetInt(opt, v)
+            }
+        }
+        return .Help
+    }
+    if words.len() == 4u64 && words[1u64] == "leaf" {
+        let id: str = normalize_identifier(words[2u64])
+        if id.len() > 0u64 {
+            if impl_from_str(words[3u64]) is .Some(im) {
+                return .SetLeafImpl(move id, im)
+            }
+        }
+        return .Help
+    }
+    .Help
+}
+
+priv fn apply_toggle_opt(mut cfg: Config, opt: ToggleOption) -> (str, bool) {
+    match opt {
+        .Enabled => { cfg.enabled = !cfg.enabled; ("enabled", cfg.enabled) },
+        .Wind => { cfg.wind_enabled = !cfg.wind_enabled; ("windEnabled", cfg.wind_enabled) },
+        .Vanilla => { cfg.always_use_vanilla_particles = !cfg.always_use_vanilla_particles; ("alwaysUseVanillaParticles", cfg.always_use_vanilla_particles) },
+        .VanillaTextures => { cfg.use_vanilla_textures = !cfg.use_vanilla_textures; ("useVanillaTextures", cfg.use_vanilla_textures) },
+        .PlayerPlaced => { cfg.drop_from_player_placed_blocks = !cfg.drop_from_player_placed_blocks; ("dropFromPlayerPlacedBlocks", cfg.drop_from_player_placed_blocks) },
+        .BlockHit => { cfg.leaves_on_block_hit = !cfg.leaves_on_block_hit; ("leavesOnBlockHit", cfg.leaves_on_block_hit) },
+        .Debug => { cfg.display_debug_data = !cfg.display_debug_data; ("displayDebugData", cfg.display_debug_data) },
+    }
+}
+
+priv fn apply_int_opt(mut cfg: Config, opt: IntOption, raw_v: i32) -> (str, i32) {
+    match opt {
+        .LeafSize => { cfg.leaf_size = clamp_i32(raw_v, MIN_LEAF_SIZE, MAX_LEAF_SIZE); ("leafSize", cfg.leaf_size) },
+        .LeafLifespan => { cfg.leaf_lifespan = clamp_i32(raw_v, MIN_LEAF_LIFESPAN, MAX_LEAF_LIFESPAN); ("leafLifespan", cfg.leaf_lifespan) },
+        .LeafSpawnRate => { cfg.leaf_spawn_rate = clamp_i32(raw_v, MIN_SPAWN_RATE, MAX_SPAWN_RATE); ("leafSpawnRate", cfg.leaf_spawn_rate) },
+        .ConiferLeafSpawnRate => { cfg.conifer_leaf_spawn_rate = clamp_i32(raw_v, MIN_SPAWN_RATE, MAX_SPAWN_RATE); ("coniferLeafSpawnRate", cfg.conifer_leaf_spawn_rate) },
+        .SnowflakeSpawnRate => { cfg.snowflake_spawn_rate = clamp_i32(raw_v, MIN_SPAWN_RATE, MAX_SPAWN_RATE); ("snowflakeSpawnRate", cfg.snowflake_spawn_rate) },
+        .MinimumFreeSpaceBelow => { cfg.minimum_free_space_below = clamp_i32(raw_v, MIN_FREE_SPACE, MAX_FREE_SPACE); ("minimumFreeSpaceBelow", cfg.minimum_free_space_below) },
+        .StartingSpawnRadius => { cfg.starting_spawn_radius = clamp_i32(raw_v, MIN_STARTING_RADIUS, MAX_STARTING_RADIUS); ("startingSpawnRadius", cfg.starting_spawn_radius) },
+        .MaxDecayLeaves => { cfg.max_decay_leaves = clamp_i32(raw_v, MIN_MAX_DECAY_LEAVES, MAX_MAX_DECAY_LEAVES); ("maxDecayLeaves", cfg.max_decay_leaves) },
+    }
+}
+
+priv fn upload_atlas_rgba(mut st: LiveState, move atlas: SpriteAtlas, rgba: [u8]) needs { marrow.Core, marrow.Gpu } {
+    // `flags = 0` selects nearest-neighbor, clamp-to-edge (`MRHI_HANDLE_SAMPLER_NEAREST`).
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(ATLAS_SIZE, ATLAS_SIZE, rgba, 0u32)
+    if tid == 0u32 {
+        st.atlas_upload_failed = true
+        marrow.Core.log(marrow.LogLevel.Warn, "fallingleaves: failed to upload 256x256 particle atlas")
+        return
+    }
+    if st.atlas_tex_id != 0u32 && st.atlas_tex_id != tid {
+        let _old: bool = marrow.Gpu.tex_destroy(st.atlas_tex_id)
+    }
+    let had_old: bool = st.atlas_tex_id != 0u32
+    st.atlas_tex_id = tid
+    st.atlas_upload_failed = false
+    st.atlas_dirty = false
+    let n_uv: u64 = atlas.uvs.len()
+    let n_reg: u16 = atlas.regular.count
+    let n_con: u16 = atlas.conifer.count
+    let n_snw: u16 = atlas.snow.count
+    let n_chr: u16 = atlas.cherry.count
+    let n_tin: u16 = atlas.vanilla_tinted.count
+    let n_cus: u64 = atlas.custom_blocks.len()
+    let from_rm: bool = atlas.loaded_from_resources
+    st.atlas = move atlas
+    if had_old {
+        // Avoid stale sprite_slot indices after a resource-pack reload.
+        st.pool.clear()
+    }
+    marrow.Core.log(
+        marrow.LogLevel.Info,
+        "fallingleaves: uploaded 256x256 atlas tex_id=${tid} rm=${from_rm} slots=${n_uv} reg=${n_reg} con=${n_con} snow=${n_snw} cherry=${n_chr} tinted=${n_tin} custom=${n_cus}",
+    )
+}
+
+priv fn ensure_atlas_from_resources(mut st: LiveState) needs { marrow.Core, marrow.Gpu, marrow.Data } {
+    if !st.atlas_dirty || st.atlas_upload_failed {
+        return
+    }
+    let (atlas, rgba): (SpriteAtlas, Vec<u8>) = build_atlas_from_resources()
+    upload_atlas_rgba(mut st, move atlas, rgba.view_of())
+}
+
+priv fn ensure_builtin_atlas(mut st: LiveState) -> u32 needs { marrow.Core, marrow.Gpu } {
+    if st.atlas_tex_id != 0u32 || st.atlas_upload_failed {
+        return st.atlas_tex_id
+    }
+    let (atlas, rgba): (SpriteAtlas, Vec<u8>) = build_builtin_atlas()
+    upload_atlas_rgba(mut st, move atlas, rgba.view_of())
+    st.atlas_tex_id
+}
+
+priv fn handle_escape(mut st: LiveState) needs { marrow.Ui } {
+    if st.config_screen.any_input_focused {
+        marrow.Ui.set_focus(0u64)
+        st.config_screen.any_input_focused = false
+        st.config_screen.escape_consumed = true
+    } else {
+        st.config_screen.reset()
+        marrow.Ui.set_focus(0u64)
+        let _closed: bool = marrow.Ui.close_local_screen()
+    }
+}
+
+priv fn reconcile_config_screen(mut st: LiveState) needs { marrow.Ui } {
+    if st.config_screen.pending_open {
+        if !marrow.Ui.gui_screen_open() {
+            if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+                let copy: Config = clone_config(st.config)
+                st.config_screen.begin_open(copy, false)
+            }
+        } else if st.config_screen.pending_ticks > 0u8 {
+            st.config_screen.pending_ticks -= 1u8
+        } else {
+            st.config_screen.pending_open = false
+        }
+    }
+    if st.config_screen.open && !marrow.Ui.is_screen_suspended() {
+        let host_open: bool = marrow.Ui.gui_screen_open()
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        let pause_ok: bool = st.config_screen.opened_over_menu || !st.pause_screen_open
+        if host_open && (sid == CONFIG_SCREEN_ID.to_u32() || sid == 0u32) && pause_ok {
+            st.config_screen.host_seen_open = true
+        } else if st.config_screen.host_seen_open {
+            st.config_screen.reset()
+        } else if st.config_screen.open_grace_ticks > 0u8 {
+            st.config_screen.open_grace_ticks -= 1u8
+        } else {
+            st.config_screen.reset()
+        }
+    }
+}
+
+priv fn hex_byte_str(v: u8) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let hi: u64 = ((v >> 4u8) & 0xFu8).to_u64()
+    let lo: u64 = (v & 0xFu8).to_u64()
+    let s: str = ""
+    s.push(digits[hi..(hi + 1u64)])
+    s.push(digits[lo..(lo + 1u64)])
+    s
+}
+
+priv fn fmt_rgb_hex(r: f32, g: f32, b: f32) -> str {
+    let ri: u8 = std.f32.floor(math.clamp_f32(r, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    let gi: u8 = std.f32.floor(math.clamp_f32(g, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    let bi: u8 = std.f32.floor(math.clamp_f32(b, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
+    let s: str = "#"
+    s.push(hex_byte_str(ri))
+    s.push(hex_byte_str(gi))
+    s.push(hex_byte_str(bi))
+    s
+}
+
+priv fn log_leaf_colors(mut st: LiveState) needs { marrow.Core, marrow.Ui, marrow.WorldRead } {
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let bid: u32 = marrow.WorldRead.biome_at(dim, floor_i32(pos.x), floor_i32(pos.y), floor_i32(pos.z))
+    let tint: marrow.BiomeTint = lookup_biome_tint(mut st.biome_cache, bid)
+    let epoch: u64 = marrow.WorldRead.appearance_epoch()
+    let ids: Vec<str> = vanilla_leaf_ids()
+    let line: str = "[FallingLeaves] colors epoch=${epoch} biome=${bid}:"
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: str = ids[i].clone()
+        let short: str = if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id.clone() }
+        if marrow.WorldRead.block_state_id(id) is .Some(sid) {
+            let app: marrow.BlockAppearance = lookup_block_appearance(mut st.app_cache, sid)
+            let (r, g, b): (f32, f32, f32) = resolve_leaf_color(app, tint, false)
+            let hx: str = fmt_rgb_hex(r, g, b)
+            let tk: u8 = app.face_tint_kind[0u64]
+            line.push(" ${short}=${hx}(t${tk})")
+        } else {
+            line.push(" ${short}=missing")
+        }
+        i += 1u64
+    }
+    marrow.Core.log(marrow.LogLevel.Info, line)
+    let _m: bool = marrow.Ui.add_client_message("[FallingLeaves] Logged resolved leaf colors (epoch=${epoch}, biome=${bid}).", marrow.CLIENT_MSG_SYSTEM)
+}
+
+/// One-time initialization hook (`.Init`).
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let cfg: Config = load_config()
+    let seed: u64 = marrow.Core.rng_seed() ^ 0x4641_4C4C_4C45_4146u64
+    sl[0u64].rng = JavaRandom.from_seed(seed)
+    sl[0u64].wind = Wind.from_seed(seed ^ 0x5749_4E44_3230_3236u64)
+    sl[0u64].apply_config(move cfg, true)
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+    marrow.Core.log(marrow.LogLevel.Info, "Falling Leaves initialized (unofficial Marrow port of 2.0.9)")
+}
+
+/// One-time shutdown hook (`.Shutdown`). Releases the GPU atlas texture and drops mod state.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
+    if try_claim_state() is .Some(lease) {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].atlas_tex_id != 0u32 {
+            let _ok: bool = marrow.Gpu.tex_destroy(sl[0u64].atlas_tex_id)
+            sl[0u64].atlas_tex_id = 0u32
+        }
+        sl[0u64].reset_world(true)
+        release_state(move lease)
+    }
+    drop_state()
+}
+
+/// Live configuration reload hook (`.ConfigReload`).
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let cfg: Config = load_config()
+    sl[0u64].apply_config(move cfg, true)
+    sl[0u64].leaves_synced = false
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+}
+
+/// Screen lifecycle hook (`.ScreenLifecycle`). Handles Mod Menu `SCREEN_EVENT_OPEN_CONFIG`
+/// and external screen closes.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        if ev.target_mod_hash != prim.id_hash_full(MOD_ID) {
+            return
+        }
+        let .Some(lease) = claim_state() else { return }
+        defer release_state(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if !sl[0u64].config_loaded {
+            let cfg: Config = load_config()
+            sl[0u64].apply_config(move cfg, false)
+        }
+        sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+        let flags: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+        if marrow.Ui.open_local_screen_ex(CONFIG_SCREEN_ID, flags) {
+            let copy: Config = clone_config(sl[0u64].config)
+            sl[0u64].config_screen.begin_open(copy, true)
+        }
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        let .Some(lease) = try_claim_state() else { return }
+        defer release_state(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].config_screen.open && sl[0u64].config_screen.host_seen_open && !marrow.Ui.is_screen_suspended() {
+            if !marrow.Ui.gui_screen_open() || (marrow.Ui.gui_screen_id() != CONFIG_SCREEN_ID.to_u32() && marrow.Ui.gui_screen_id() != 0u32) {
+                sl[0u64].config_screen.reset()
+            }
+        }
+    }
+}
+
+/// Fixed-rate 20 Hz client tick hook (`.ClientTick`).
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead, marrow.Data, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        let cfg: Config = load_config()
+        sl[0u64].apply_config(move cfg, true)
+    }
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+
+    let vitals_opt: Option<marrow.PlayerVitals> = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID)
+    if vitals_opt.is_none() {
+        if sl[0u64].in_world {
+            // Disconnected from world: clear particles, caches, and any in-world config screen.
+            sl[0u64].reset_world(true)
+        } else {
+            // Keep config screen alive when opened over TitleScreen via Mod Menu.
+            reconcile_config_screen(mut sl[0u64])
+        }
+        return
+    }
+
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let wid: marrow.WorldIdentity = marrow.WorldRead.world_identity()
+    let level_changed: bool = !sl[0u64].in_world
+        || sl[0u64].last_dim != dim
+        || (wid.dim_epoch != 0u64 && wid.dim_epoch != sl[0u64].last_dim_epoch)
+        || (wid.world_epoch != 0u64 && wid.world_epoch != sl[0u64].last_world_epoch)
+    if level_changed {
+        let world_swapped: bool = sl[0u64].in_world && wid.world_epoch != 0u64 && wid.world_epoch != sl[0u64].last_world_epoch
+        sl[0u64].pool.clear()
+        sl[0u64].block_cache.invalidate()
+        sl[0u64].biome_cache.reset()
+        sl[0u64].tags_ready = false
+        sl[0u64].leaves_synced = false
+        sl[0u64].in_world = true
+        sl[0u64].last_dim = dim
+        sl[0u64].last_dim_epoch = wid.dim_epoch
+        sl[0u64].last_world_epoch = wid.world_epoch
+        sl[0u64].active_dim_hash = resolve_dimension_hash(sl[0u64].known, wid, dim)
+        sl[0u64].world_ticks = 0u64
+        // Matches upstream `MinecraftClientMixin.initWind` (`Minecraft.setLevel`).
+        sl[0u64].wind.reset()
+        if world_swapped {
+            sl[0u64].config_screen.reset()
+        }
+    }
+
+    reconcile_config_screen(mut sl[0u64])
+
+    // Detect client resource reload via `WorldRead.appearance_epoch()` (clears `TextureCache`
+    // and rebuilds the dynamic particle sprite atlas from `DATA_DOMAIN_CLIENT`).
+    let epoch: u64 = marrow.WorldRead.appearance_epoch()
+    if epoch != sl[0u64].app_cache.epoch {
+        sl[0u64].app_cache.epoch = epoch
+        sl[0u64].app_cache.invalidate()
+        sl[0u64].biome_cache.invalidate_tints()
+        sl[0u64].atlas_dirty = true
+        sl[0u64].atlas_upload_failed = false
+    }
+    if sl[0u64].atlas_dirty {
+        ensure_atlas_from_resources(mut sl[0u64])
+    }
+
+    let wt: u64 = sl[0u64].world_ticks
+    sl[0u64].world_ticks = wt + 1u64
+
+    // Sync `#minecraft:leaves` tag and `minecraft:worldgen/biome` registry (matches
+    // upstream `ClientPlayNetworkHandlerMixin.loadRegisteredLeafBlocks`).
+    let drev: u64 = marrow.Data.data_revision()
+    if drev != sl[0u64].last_data_rev && sl[0u64].last_data_rev != 0u64 {
+        sl[0u64].leaves_synced = false
+        sl[0u64].block_cache.invalidate()
+    }
+    sl[0u64].last_data_rev = drev
+
+    if !sl[0u64].tags_ready && (wt % 10u64) == 0u64 {
+        let ok: bool = marrow.Data.tag_has(
+            sl[0u64].known.tag_leaves,
+            resource.key_from_bits(sl[0u64].known.blk_oak_leaves),
+        )
+        if ok {
+            sl[0u64].tags_ready = true
+            sl[0u64].block_cache.invalidate()
+        }
+    }
+    if sl[0u64].tags_ready && !sl[0u64].leaves_synced {
+        let kh: KnownHashes = sl[0u64].known
+        let added: u32 = sync_registered_leaves(mut sl[0u64].config, kh, true)
+        sl[0u64].leaves_synced = true
+        if added > 0u32 {
+            sl[0u64].block_cache.invalidate()
+            if sl[0u64].config.display_debug_data {
+                marrow.Core.log(marrow.LogLevel.Info, "fallingleaves: discovered ${added} additional #minecraft:leaves block(s)")
+            }
+        }
+    }
+    if !sl[0u64].biome_cache.registry_loaded && (wt % 10u64) == 0u64 {
+        let kh: KnownHashes = sl[0u64].known
+        let _ok: bool = sl[0u64].biome_cache.sync_registry(kh)
+    }
+    if sl[0u64].active_dim_hash == 0u64 && (wt % 20u64) == 0u64 {
+        sl[0u64].active_dim_hash = resolve_dimension_hash(sl[0u64].known, wid, dim)
+    }
+
+    // Note: exact `Minecraft.isPaused()` (singleplayer pause vs non-pausing multiplayer
+    // PauseScreen, plus F3+Esc / OptionsScreen) and `Options.particles()` await `GAP-VIS-01`.
+    let winfo: Option<marrow.WorldInfo> = marrow.WorldRead.world_info(dim)
+    sl[0u64].light_env = light_env_from_world(dim, winfo)
+    let can_weather: bool = dim != -1i32 && dim != 1i32
+    let (is_raining, is_thundering): (bool, bool) = if can_weather {
+        if winfo is .Some(wi) {
+            (wi.rain > RAIN_LEVEL_THRESHOLD, wi.thunder > THUNDER_LEVEL_THRESHOLD)
+        } else {
+            (false, false)
+        }
+    } else {
+        (false, false)
+    }
+
+    let player_pos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    if !std.f64.is_finite(player_pos.x) || !std.f64.is_finite(player_pos.y) || !std.f64.is_finite(player_pos.z) {
+        return
+    }
+
+    tick_simulation(mut sl[0u64], dim, is_raining, is_thundering, player_pos)
+}
+
+priv fn tick_simulation(
+    mut st: LiveState,
+    dim: i32,
+    is_raining: bool,
+    is_thundering: bool,
+    player_pos: marrow.Vec3d,
+) needs { marrow.WorldRead, marrow.Data } {
+    st.pool.begin_tick()
+
+    // Matches `ParticleManagerMixin.tick`: advance `Wind` only when `CONFIG.enabled`.
+    if st.config.enabled {
+        let windless: bool = is_windless_dim_hash(st.windless_hashes.view_of(), st.active_dim_hash)
+        st.wind.tick(st.config.wind_enabled, windless, is_raining, is_thundering)
+    }
+
+    // Step existing particles (even if `enabled` was just toggled off, matching vanilla `ParticleEngine`).
+    let wx: f32 = st.wind.wind_x
+    let wz: f32 = st.wind.wind_z
+    let kh: KnownHashes = st.known
+    let tags_ready: bool = st.tags_ready
+    st.pool.tick_live(
+        dim, is_raining, wx, wz,
+        mut st.block_cache, kh, st.config, st.spawners.view_of(), tags_ready,
+    )
+
+    // Sample `ClientLevel.animateTick` (667 @ r=16 + 667 @ r=32) when enabled.
+    if st.config.enabled {
+        let px: i32 = floor_i32(player_pos.x)
+        let py: i32 = floor_i32(player_pos.y)
+        let pz: i32 = floor_i32(player_pos.z)
+        let rng: JavaRandom = st.rng
+        let season: Option<Season> = st.current_season
+        run_animate_tick_live(
+            mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
+            kh, st.config, st.spawners.view_of(), tags_ready, season, dim, px, py, pz, mut rng,
+        )
+        st.rng = rng
+    }
+
+    // Note on blocked live triggers (implemented & tested, awaiting Pillar J core primitives):
+    //   - `GAP-VIS-02`: drain `st.pool.pending_vanilla` (lava pop + `ParticleImplementation.Vanilla`)
+    //     via `Gpu.spawn_client_particle`.
+    //   - `GAP-VIS-05`: suppress vanilla `FallingParticlesLeavesBlock` emissions via `Gpu.set_particle_filter`.
+    //   - `GAP-VIS-06`: `WorldRead.heightmap_y(WORLD_SURFACE)` for snow-capped trees + blended `BiomeColors`.
+    //   - `GAP-FL-01`: call `handle_leaf_block_hit_live` from client `MultiPlayerGameMode.startDestroyBlock`.
+    //   - `GAP-FL-02`: call `handle_leaf_decay_live` from `old_state` / leaf-decay block change event.
+}
+
+priv fn render_live_vfx(mut st: LiveState, tid: u32, cam: marrow.CameraPose, lenv: LightEnv) needs { marrow.Gpu } {
+    let quads: u64 = st.pool.build_vfx_batch(st.atlas, cam, lenv)
+    if quads > 0u64 {
+        let _sent: u64 = st.pool.submit_vfx_batches(tid, quads)
+    }
+}
+
+/// Post-world 3D render hook (`.WorldRenderInstanced`).
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu } {
+    let .Some(lease) = try_claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].in_world || sl[0u64].pool.count == 0u64 {
+        return
+    }
+    let tid: u32 = ensure_builtin_atlas(mut sl[0u64])
+    if tid == 0u32 {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let lenv: LightEnv = sl[0u64].light_env
+    render_live_vfx(mut sl[0u64], tid, cam, lenv)
+}
+
+/// 2D post-GUI UI hook (`.Hud2d`). Renders the native 3-tab config screen when open.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Save } {
+    let .Some(lease) = try_claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_screen.open || marrow.Ui.is_screen_suspended() {
+        return
+    }
+    if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        if !sl[0u64].config_screen.escape_consumed {
+            handle_escape(mut sl[0u64])
+            if !sl[0u64].config_screen.open {
+                return
+            }
+        }
+    } else {
+        sl[0u64].config_screen.escape_consumed = false
+    }
+
+    let hc: bool = sl[0u64].high_contrast
+    let action: ConfigScreenAction = render_config_screen(mut sl[0u64].config_screen, hc)
+    match action {
+        .None => {},
+        .SaveAndClose => {
+            let saved: Config = sanitize_config(sl[0u64].config_screen.draft)
+            save_config(saved)
+            sl[0u64].apply_config(move saved, true)
+            sl[0u64].config_screen.reset()
+            marrow.Ui.set_focus(0u64)
+            let _closed: bool = marrow.Ui.close_local_screen()
+        },
+        .CancelAndClose => {
+            sl[0u64].config_screen.reset()
+            marrow.Ui.set_focus(0u64)
+            let _closed: bool = marrow.Ui.close_local_screen()
+        },
+    }
+}
+
+/// Client-only `/fallingleaves` command hook (`.ClientCommand`). Never forwarded to the server.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Save } {
+    let cmd: ClientCommand = parse_client_command(marrow.Core.command_text())
+    if cmd is .Ignore {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        let cfg: Config = load_config()
+        sl[0u64].apply_config(move cfg, true)
+    }
+
+    match cmd {
+        .Ignore => {},
+        .OpenConfig => {
+            if marrow.Ui.open_local_screen(CONFIG_SCREEN_ID) {
+                let copy: Config = clone_config(sl[0u64].config)
+                sl[0u64].config_screen.begin_open(copy, false)
+            } else {
+                sl[0u64].config_screen.pending_open = true
+                sl[0u64].config_screen.pending_ticks = CONFIG_OPEN_MAX_WAIT_TICKS
+            }
+        },
+        .ReloadConfig => {
+            let cfg: Config = load_config()
+            sl[0u64].apply_config(move cfg, true)
+            sl[0u64].leaves_synced = false
+            let _m: bool = marrow.Ui.add_client_message("[FallingLeaves] Reloaded config/fallingleaves.bcfg.", marrow.CLIENT_MSG_SYSTEM)
+        },
+        .ResetConfig => {
+            let cfg: Config = Config.defaults()
+            save_config(cfg)
+            sl[0u64].apply_config(move cfg, true)
+            sl[0u64].leaves_synced = false
+            let _m: bool = marrow.Ui.add_client_message("[FallingLeaves] Reset config to defaults.", marrow.CLIENT_MSG_SYSTEM)
+        },
+        .Status => {
+            let live: u64 = sl[0u64].pool.count
+            let tot: u64 = sl[0u64].pool.total_spawned
+            let reg: u64 = sl[0u64].pool.spawned_regular
+            let con: u64 = sl[0u64].pool.spawned_conifer
+            let chr: u64 = sl[0u64].pool.spawned_cherry
+            let snw: u64 = sl[0u64].pool.spawned_snow
+            let van: u64 = sl[0u64].pool.total_vanilla_requested
+            let lava: u64 = sl[0u64].pool.total_lava_burned
+            let ws: str = wind_state_name(sl[0u64].wind.state)
+            let wspeed: f32 = std.f64.sqrt((sl[0u64].wind.wind_x * sl[0u64].wind.wind_x + sl[0u64].wind.wind_z * sl[0u64].wind.wind_z).to_f64()).to_f32()
+            let wsp: str = format_f32_2dp(wspeed)
+            let tid: u32 = sl[0u64].atlas_tex_id
+            let slots: u64 = sl[0u64].atlas.uvs.len()
+            let nchr: u16 = sl[0u64].atlas.cherry.count
+            let ntin: u16 = sl[0u64].atlas.vanilla_tinted.count
+            let tr: bool = sl[0u64].tags_ready
+            let nl: u64 = sl[0u64].config.leaf_settings.len()
+            let en: bool = sl[0u64].config.enabled
+            let msg: str = "[FallingLeaves] en=${en} live=${live} tot=${tot} (reg=${reg} con=${con} chr=${chr} snw=${snw} vanReq=${van} lava=${lava}) wind=${ws}:${wsp} atlas=${tid}(${slots},c=${nchr},t=${ntin}) tags=${tr} leaves=${nl}"
+            let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
+            marrow.Core.log(marrow.LogLevel.Info, msg)
+        },
+        .Colors => {
+            log_leaf_colors(mut sl[0u64])
+        },
+        .Toggle(opt) => {
+            let next: Config = clone_config(sl[0u64].config)
+            let (name, val): (str, bool) = apply_toggle_opt(mut next, opt)
+            save_config(next)
+            sl[0u64].apply_config(move next, opt == ToggleOption.Wind)
+            let st_s: str = if val { "ON" } else { "OFF" }
+            let msg: str = "[FallingLeaves] ${name}: ${st_s}"
+            let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_ACTIONBAR)
+            marrow.Core.log(marrow.LogLevel.Info, msg)
+        },
+        .SetInt(opt, raw_v) => {
+            let next: Config = clone_config(sl[0u64].config)
+            let (name, val): (str, i32) = apply_int_opt(mut next, opt, raw_v)
+            save_config(next)
+            sl[0u64].apply_config(move next, false)
+            let msg: str = "[FallingLeaves] ${name} = ${val}"
+            let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_ACTIONBAR)
+            marrow.Core.log(marrow.LogLevel.Info, msg)
+        },
+        .SetLeafImpl(id, im) => {
+            let next: Config = clone_config(sl[0u64].config)
+            if next.ensure_leaf_entry(id) is .Some(idx) {
+                next.leaf_settings[idx].particle_implementation = im
+                save_config(next)
+                sl[0u64].apply_config(move next, false)
+                let ims: str = impl_name(im)
+                let msg: str = "[FallingLeaves] ${id} -> ${ims}"
+                let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_ACTIONBAR)
+                marrow.Core.log(marrow.LogLevel.Info, msg)
+            } else {
+                let _m: bool = marrow.Ui.add_client_message("[FallingLeaves] Could not update leaf entry.", marrow.CLIENT_MSG_SYSTEM)
+            }
+        },
+        .AddSpawner(spec) => {
+            let next: Config = clone_config(sl[0u64].config)
+            if !vec_contains_str(next.leaf_spawners.view_of(), spec) && next.leaf_spawners.len() < MAX_LIST_ENTRIES {
+                next.leaf_spawners.push(spec.clone())
+            }
+            save_config(next)
+            sl[0u64].apply_config(move next, false)
+            let msg: str = "[FallingLeaves] Added leaf spawner: ${spec}"
+            let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
+            marrow.Core.log(marrow.LogLevel.Info, msg)
+        },
+        .RemoveSpawner(spec) => {
+            let next: Config = clone_config(sl[0u64].config)
+            let kept: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < next.leaf_spawners.len() {
+                if next.leaf_spawners[i] != spec {
+                    kept.push(next.leaf_spawners[i].clone())
+                }
+                i += 1u64
+            }
+            next.leaf_spawners = move kept
+            save_config(next)
+            sl[0u64].apply_config(move next, false)
+            let msg: str = "[FallingLeaves] Removed leaf spawner: ${spec}"
+            let _m: bool = marrow.Ui.add_client_message(msg, marrow.CLIENT_MSG_SYSTEM)
+            marrow.Core.log(marrow.LogLevel.Info, msg)
+        },
+        .Help => {
+            let _m: bool = marrow.Ui.add_client_message(
+                "[FallingLeaves] Usage: /fallingleaves [config|reload|reset|status|colors|toggle <opt>|set <opt> <n>|leaf <id> <impl>|spawner add|remove <state>]",
+                marrow.CLIENT_MSG_SYSTEM,
+            )
+        },
+    }
+}

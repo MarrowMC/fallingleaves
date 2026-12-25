@@ -1,0 +1,260 @@
+namespace fallingleaves
+
+// Deterministic, zero-allocation 48-bit LCG matching `java.util.Random`
+// (and Minecraft's `LegacyRandomSource`), plus upstream `TriangularDistribution`
+// and `SmoothNoise` from `randommcsomethin.fallingleaves.math`.
+
+priv const LCG_MULT: u64 = 0x5_DEEC_E66Du64
+priv const LCG_ADD: u64 = 0xBu64
+priv const LCG_MASK: u64 = (1u64 << 48u64) - 1u64
+
+/// Full turn `2 * pi` as `f32` (matches upstream `Wind.TAU` and `FallingLeafParticle.TAU`).
+pub const TAU_F32: f32 = 6.2831855f32
+/// Full turn `2 * pi` as `f64`.
+pub const TAU_F64: f64 = 6.283185307179586f64
+/// Degrees-to-radians factor as `f64`.
+pub const DEG_TO_RAD_F64: f64 = 0.017453292519943295f64
+
+/// Deterministic 48-bit `java.util.Random`-compatible PRNG.
+@derive(Copy, Eq)
+pub struct JavaRandom {
+    /// Scrambled 48-bit internal LCG state.
+    pub seed: u64
+}
+
+/// Constructs a `JavaRandom` from `raw_seed` using `java.util.Random`'s initial scramble.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.from_seed(raw_seed: u64) -> JavaRandom {
+    JavaRandom { seed: (raw_seed ^ LCG_MULT) & LCG_MASK }
+}
+
+/// Advances the LCG and returns the top `bits` (`1..=32`) as an unsigned `u32`.
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_bits(mut r: JavaRandom, bits: u32) -> u32 {
+    let b: u32 = if bits == 0u32 { 1u32 } else if bits > 32u32 { 32u32 } else { bits }
+    let next: u64 = (r.seed * LCG_MULT + LCG_ADD) & LCG_MASK
+    r.seed = next
+    (next >> (48u32 - b).to_u64()).to_u32()
+}
+
+/// Returns a uniformly distributed `i32` in `0..bound` (`0` when `bound <= 0`).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_int(mut r: JavaRandom, bound: i32) -> i32 {
+    if bound <= 0i32 {
+        return 0i32
+    }
+    let bu: u32 = bound.to_u32()
+    let m: u32 = bu - 1u32
+    if (bu & m) == 0u32 {
+        let bits: u64 = r.next_bits(31u32).to_u64()
+        return ((bu.to_u64() * bits) >> 31u64).to_i32()
+    }
+    let tries: u32 = 0u32
+    while tries < 64u32 {
+        let u: u32 = r.next_bits(31u32)
+        let rem: u32 = u % bu
+        if (u - rem) <= (0x7FFF_FFFFu32 - m) {
+            return rem.to_i32()
+        }
+        tries += 1u32
+    }
+    (r.next_bits(31u32) % bu).to_i32()
+}
+
+/// Returns a uniformly distributed `bool`.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_bool(mut r: JavaRandom) -> bool {
+    r.next_bits(1u32) != 0u32
+}
+
+/// Returns a uniformly distributed `f32` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_float(mut r: JavaRandom) -> f32 {
+    r.next_bits(24u32).to_f32() / 16_777_216.0f32
+}
+
+/// Returns a uniformly distributed `f64` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn JavaRandom.next_double(mut r: JavaRandom) -> f64 {
+    let hi: u64 = r.next_bits(26u32).to_u64()
+    let lo: u64 = r.next_bits(27u32).to_u64()
+    ((hi << 27u64) + lo).to_f64() / 9_007_199_254_740_992.0f64
+}
+
+/// Draws a `Binomial(trials, 0.5)` count matching upstream's `nextBoolean()` loops
+/// for block-hit (`3` leaves, `6` snow) and decay (`maxDecayLeaves`, `2 * maxDecayLeaves`).
+@budget(max_heap_allocs: 0)
+pub fn binomial_half(mut rng: JavaRandom, trials: i32) -> i32 {
+    if trials <= 0i32 {
+        return 0i32
+    }
+    let count: i32 = 0i32
+    let i: i32 = 0i32
+    while i < trials {
+        if rng.next_bool() {
+            count += 1i32
+        }
+        i += 1i32
+    }
+    count
+}
+
+/// Floors a finite `f64` to `i32`, clamping out-of-range and non-finite inputs safely.
+@budget(max_heap_allocs: 0)
+pub fn floor_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let f: f64 = std.f64.floor(v)
+    if f <= -2_147_483_648.0f64 {
+        -2_147_483_648i32
+    } else if f >= 2_147_483_647.0f64 {
+        2_147_483_647i32
+    } else {
+        f.to_i32()
+    }
+}
+
+/// Returns `|v|` for `f64` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn abs_f64(v: f64) -> f64 {
+    if v < 0.0f64 { -v } else { v }
+}
+
+/// Returns `|v|` for `f32` without allocating.
+@budget(max_heap_allocs: 0)
+pub fn abs_f32(v: f32) -> f32 {
+    if v < 0.0f32 { -v } else { v }
+}
+
+/// Returns `|a - b|` for `i32` without overflowing on extreme coordinates.
+@budget(max_heap_allocs: 0)
+pub fn abs_diff_i32(a: i32, b: i32) -> i64 {
+    let d: i64 = a.to_i64() - b.to_i64()
+    if d < 0i64 { -d } else { d }
+}
+
+/// Clamps an `i32` into `lo..=hi`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Triangular probability distribution on `[a, b]` with mode `c`
+/// (matches upstream `randommcsomethin.fallingleaves.math.TriangularDistribution`).
+@derive(Copy, Eq)
+pub struct TriangularDistribution {
+    /// Minimum value.
+    pub a: f32
+    /// Maximum value (`b > a`).
+    pub b: f32
+    /// Most likely value (`a <= c <= b`).
+    pub c: f32
+    /// Precomputed split `(c - a) / (b - a)`.
+    pub f: f32
+}
+
+/// Constructs a sanitized `TriangularDistribution` with minimum `a`, maximum `b`, and mode `c`.
+@budget(max_heap_allocs: 0)
+pub fn TriangularDistribution.new(a: f32, b: f32, c: f32) -> TriangularDistribution {
+    let sa: f32 = if std.f32.is_finite(a) { a } else { 0.0f32 }
+    let sb: f32 = if std.f32.is_finite(b) && b > sa { b } else { sa + 1.0f32 }
+    let sc: f32 = if std.f32.is_finite(c) { math.clamp_f32(c, sa, sb) } else { sa }
+    let f: f32 = (sc - sa) / (sb - sa)
+    TriangularDistribution { a: sa, b: sb, c: sc, f: f }
+}
+
+/// Samples one value from `d` using a uniform draw `u` in `[0.0, 1.0)`.
+@budget(max_heap_allocs: 0)
+pub fn TriangularDistribution.sample_u(d: TriangularDistribution, u_raw: f32) -> f32 {
+    let u: f32 = if std.f32.is_finite(u_raw) { math.clamp_f32(u_raw, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let span: f64 = (d.b - d.a).to_f64()
+    if u < d.f {
+        let inside: f64 = u.to_f64() * span * (d.c - d.a).to_f64()
+        let root: f64 = if inside > 0.0f64 { std.f64.sqrt(inside) } else { 0.0f64 }
+        math.clamp_f32(d.a + root.to_f32(), d.a, d.b)
+    } else {
+        let inside: f64 = (1.0f32 - u).to_f64() * span * (d.b - d.c).to_f64()
+        let root: f64 = if inside > 0.0f64 { std.f64.sqrt(inside) } else { 0.0f64 }
+        math.clamp_f32(d.b - root.to_f32(), d.a, d.b)
+    }
+}
+
+/// Samples one value from `d` using `rng`.
+@budget(max_heap_allocs: 0)
+pub fn TriangularDistribution.sample(d: TriangularDistribution, mut rng: JavaRandom) -> f32 {
+    d.sample_u(rng.next_float())
+}
+
+/// Cubic Hermite smoothstep `t * t * (3 - 2 * t)` for `t` in `[0, 1]`
+/// (matches upstream `SmoothNoise.smoothstep`).
+@budget(max_heap_allocs: 0)
+pub fn smoothstep(t: f32) -> f32 {
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+/// Piecewise-interpolated 1D tick-driven noise channel matching upstream `SmoothNoise`.
+/// Because Blood closures cannot live in struct fields, `step` returns `true` when
+/// an interval boundary is reached so the caller supplies the next sample via `advance_to`.
+@derive(Copy, Eq)
+pub struct SmoothNoise {
+    /// Start value of the current interval.
+    pub left_noise: f32
+    /// End value of the current interval.
+    pub right_noise: f32
+    /// Elapsed ticks within the current interval (`0..tick_interval`).
+    pub ticks: i32
+    /// Normalized phase `ticks / tick_interval` in `[0.0, 1.0)`.
+    pub t: f32
+    /// Number of ticks per interval (`>= 1`).
+    pub tick_interval: i32
+}
+
+/// Creates a `SmoothNoise` channel starting at `initial` and heading toward `first_right`.
+@budget(max_heap_allocs: 0)
+pub fn SmoothNoise.new(tick_interval: i32, initial: f32, first_right: f32) -> SmoothNoise {
+    let iv: i32 = if tick_interval < 1i32 { 1i32 } else { tick_interval }
+    SmoothNoise {
+        left_noise: initial
+        right_noise: first_right
+        ticks: 0i32
+        t: 0.0f32
+        tick_interval: iv
+    }
+}
+
+/// Advances `n` by one tick. Returns `true` when the interval rolled over and the caller
+/// must immediately call `n.push_next(sample)` to draw the new `right_noise`.
+@budget(max_heap_allocs: 0)
+pub fn SmoothNoise.step(mut n: SmoothNoise) -> bool {
+    n.ticks += 1i32
+    if n.ticks >= n.tick_interval {
+        n.ticks = 0i32
+        n.t = 0.0f32
+        n.left_noise = n.right_noise
+        true
+    } else {
+        n.t = n.ticks.to_f32() / n.tick_interval.to_f32()
+        false
+    }
+}
+
+/// Sets the new target `right_noise` after `step()` returned `true`.
+@budget(max_heap_allocs: 0)
+pub fn SmoothNoise.push_next(mut n: SmoothNoise, next_val: f32) {
+    n.right_noise = next_val
+}
+
+/// Linear interpolation between `left_noise` and `right_noise` (`SmoothNoise.getLerp`).
+@budget(max_heap_allocs: 0)
+pub fn SmoothNoise.get_lerp(n: SmoothNoise) -> f32 {
+    n.left_noise + n.t * (n.right_noise - n.left_noise)
+}
+
+/// Smoothstep interpolation between `left_noise` and `right_noise` (`SmoothNoise.getNoise`).
+@budget(max_heap_allocs: 0)
+pub fn SmoothNoise.get_noise(n: SmoothNoise) -> f32 {
+    n.left_noise + smoothstep(n.t) * (n.right_noise - n.left_noise)
+}

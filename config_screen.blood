@@ -1,0 +1,1077 @@
+namespace fallingleaves
+
+// Native Minecraft-styled 3-tab configuration screen covering every option in
+// upstream `FallingLeavesConfig` (v2, 2.0.9), `LeafSettingsGuiProvider`, and
+// `StringSetGuiProvider`:
+//   - `General`: 7 toggles, 6 notched sliders, editable `windlessDimensions` list
+//   - `Leaf Block Settings`: search box, localized sort (`TranslationComparator`),
+//     `*` suffix for modified entries, mod-name tooltip (`Core.mod_name_for_namespace`),
+//     expandable per-block editor (`Particle Implementation` cycle, `Spawn Rate Multiplier`
+//     0%..1500% step 10% slider, `isConiferBlock` toggle, `spawnBreakingLeaves` toggle,
+//     per-entry `Reset`)
+//   - `Experimental`: 3 float multiplier fields, 2 notched sliders, `registerParticles`
+//     toggle, editable `leafSpawners` list (`ns:path` or `ns:path[k=v,...]`)
+//
+// Built with `kit_vanilla` SDK widgets: 0 px corners, tactile 9-slice beveled panel,
+// physically fused top stone tabs, single recessed inset well with flat rows and
+// chunky pixel scrollbar, per-row `R` reset, multi-line hover tooltips, two-step
+// `Escape`, backdrop click capture, and HUD exclusion rectangle.
+
+/// Local `MarrowScreen` identifier for the Falling Leaves config screen (`"FL"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x464Cu16
+/// Ticks to wait after `/fallingleaves` if a transient screen has not closed yet.
+pub const CONFIG_OPEN_MAX_WAIT_TICKS: u8 = 10u8
+
+/// Tab index: `General`.
+pub const TAB_GENERAL: u32 = 0u32
+/// Tab index: `Leaf Block Settings`.
+pub const TAB_LEAVES: u32 = 1u32
+/// Tab index: `Experimental`.
+pub const TAB_EXPERIMENTAL: u32 = 2u32
+
+priv const CFG_BACKDROP_RGBA: u32 = 0x0000_0088u32
+priv const CFG_INVALID_BORDER_RGBA: u32 = 0xD941_41FFu32
+priv const CFG_ROW_ALT_RGBA: u32 = 0xFFFF_FF08u32
+priv const CFG_ROW_HOVER_RGBA: u32 = 0xFFFF_FF16u32
+priv const CFG_ROW_EXPANDED_RGBA: u32 = 0x66AA_4424u32
+priv const CFG_SUB_BG_RGBA: u32 = 0x0000_0030u32
+priv const CFG_SECTION_LINE_RGBA: u32 = 0xFFFF_FF22u32
+
+priv const CFG_PANEL_MAX_W: f32 = 420.0f32
+priv const CFG_PANEL_MAX_H: f32 = 288.0f32
+priv const CFG_TAB_H: f32 = 18.0f32
+priv const CFG_PAD: f32 = 8.0f32
+priv const CFG_HEADER_H: f32 = 20.0f32
+priv const CFG_FOOTER_H: f32 = 28.0f32
+priv const CFG_SEARCH_BAR_H: f32 = 21.0f32
+priv const CFG_ROW_H: f32 = 20.0f32
+priv const CFG_LIST_ROW_H: f32 = 18.0f32
+priv const CFG_SECTION_H: f32 = 16.0f32
+priv const CFG_ADD_ROW_H: f32 = 22.0f32
+priv const CFG_CTRL_H: f32 = 16.0f32
+priv const CFG_SLIDER_W: f32 = 112.0f32
+priv const CFG_CYCLE_W: f32 = 88.0f32
+priv const CFG_FLOAT_W: f32 = 64.0f32
+priv const CFG_RESET_W: f32 = 16.0f32
+priv const CFG_SCROLLBAR_W: f32 = 8.0f32
+priv const CFG_LEAF_SUB_H: f32 = 84.0f32 // 4 * 20 + 4 padding
+
+/// One sorted, localized row handle for the `Leaf Block Settings` tab.
+pub struct LeafRowDisplay {
+    /// Index into `ConfigScreenState.draft.leaf_settings`.
+    pub entry_idx: u64
+    /// `block_hash` of the entry.
+    pub block_hash: u64
+    /// Localized display name (or `block_id` fallback).
+    pub label: str
+    /// Lowercased ASCII sort/search key.
+    pub search_key: str
+    /// Owning mod display name (for tooltip).
+    pub mod_name: str
+}
+
+/// Session-only state for the in-game config screen (never persisted to disk).
+pub struct ConfigScreenState {
+    /// `true` while the config screen is open.
+    pub open: bool
+    /// `true` when opened over a menu (e.g. `TitleScreen` / `PauseScreen` via Mod Menu).
+    pub opened_over_menu: bool
+    /// `true` while waiting to open `MarrowScreen` after `/fallingleaves`.
+    pub pending_open: bool
+    /// Remaining ticks before discarding a stale `pending_open`.
+    pub pending_ticks: u8
+    /// `true` once the host reflected `MarrowScreen` as open.
+    pub host_seen_open: bool
+    /// Grace ticks while waiting for `open_local_screen` to reflect in `gui_screen_open`.
+    pub open_grace_ticks: u8
+    /// Active tab (`TAB_GENERAL`, `TAB_LEAVES`, `TAB_EXPERIMENTAL`).
+    pub active_tab: u32
+    /// Editable draft copy of `Config` (committed only on `Done`).
+    pub draft: Config
+    /// Vertical scroll offset inside the recessed list well.
+    pub scroll_y: f32
+    /// `true` when any text input held focus on the last rendered frame.
+    pub any_input_focused: bool
+    /// `true` when `Escape` was consumed this press to blur a text input.
+    pub escape_consumed: bool
+    /// Search filter text on `Leaf Block Settings`.
+    pub search_text: str
+    /// `block_hash` of the currently expanded leaf entry (`0` = none).
+    pub expanded_leaf_hash: u64
+    /// Raw text buffer for adding a dimension to `windlessDimensions`.
+    pub add_dim_text: str
+    /// Raw text buffer for adding an entry to `leafSpawners`.
+    pub add_spawner_text: str
+    /// Raw text buffer for `fallSpawnRateFactor`.
+    pub fall_text: str
+    /// Raw text buffer for `winterSpawnRateFactor`.
+    pub winter_text: str
+    /// Raw text buffer for `decaySpawnRateFactor`.
+    pub decay_text: str
+    /// Cached sorted/localized display rows for `Leaf Block Settings`.
+    pub leaf_rows: Vec<LeafRowDisplay>
+    /// `true` when `leaf_rows` needs to be rebuilt from `draft.leaf_settings`.
+    pub leaf_rows_dirty: bool
+}
+
+/// Returns a closed `ConfigScreenState` initialized to defaults.
+pub fn ConfigScreenState.new() -> ConfigScreenState {
+    ConfigScreenState {
+        open: false
+        opened_over_menu: false
+        pending_open: false
+        pending_ticks: 0u8
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        active_tab: TAB_GENERAL
+        draft: Config.defaults()
+        scroll_y: 0.0f32
+        any_input_focused: false
+        escape_consumed: false
+        search_text: ""
+        expanded_leaf_hash: 0u64
+        add_dim_text: ""
+        add_spawner_text: ""
+        fall_text: "1.8"
+        winter_text: "0.1"
+        decay_text: "2.6"
+        leaf_rows: Vec.new<LeafRowDisplay>()
+        leaf_rows_dirty: true
+    }
+}
+
+/// Replaces `draft` and refreshes all editable text buffers from `cfg`.
+pub fn ConfigScreenState.sync_from_config(mut sc: ConfigScreenState, cfg: Config) {
+    let s: Config = sanitize_config(cfg)
+    sc.fall_text = format_f32_2dp(s.fall_spawn_rate_factor)
+    sc.winter_text = format_f32_2dp(s.winter_spawn_rate_factor)
+    sc.decay_text = format_f32_2dp(s.decay_spawn_rate_factor)
+    sc.add_dim_text = ""
+    sc.add_spawner_text = ""
+    sc.draft = move s
+    sc.leaf_rows_dirty = true
+}
+
+/// Marks the config screen open with a fresh draft copied from `cfg`.
+pub fn ConfigScreenState.begin_open(mut sc: ConfigScreenState, cfg: Config, over_menu: bool) {
+    sc.open = true
+    sc.opened_over_menu = over_menu
+    sc.pending_open = false
+    sc.pending_ticks = 0u8
+    sc.host_seen_open = false
+    sc.open_grace_ticks = 8u8
+    sc.scroll_y = 0.0f32
+    sc.any_input_focused = false
+    sc.escape_consumed = false
+    sc.search_text = ""
+    sc.expanded_leaf_hash = 0u64
+    sc.sync_from_config(cfg)
+}
+
+/// Clears all session-only config screen state (prevents ghost screens).
+pub fn ConfigScreenState.reset(mut sc: ConfigScreenState) {
+    sc.open = false
+    sc.opened_over_menu = false
+    sc.pending_open = false
+    sc.pending_ticks = 0u8
+    sc.host_seen_open = false
+    sc.open_grace_ticks = 0u8
+    sc.active_tab = TAB_GENERAL
+    sc.scroll_y = 0.0f32
+    sc.any_input_focused = false
+    sc.escape_consumed = false
+    sc.search_text = ""
+    sc.expanded_leaf_hash = 0u64
+    sc.leaf_rows.clear()
+    sc.sync_from_config(Config.defaults())
+}
+
+/// Outcome returned by `render_config_screen` for one frame.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Keep the screen open with the current draft.
+    None
+    /// Save `draft` to `config/fallingleaves.bcfg`, apply + reset `Wind`, and close.
+    SaveAndClose
+    /// Discard `draft` and close.
+    CancelAndClose
+}
+
+/// Converts ASCII uppercase bytes to lowercase (preserving non-ASCII UTF-8 bytes unchanged).
+pub fn ascii_lower(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch: u8 = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+        i += 1u64
+    }
+    try { b.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Lexicographical comparison of two UTF-8 strings (used for `TranslationComparator`).
+@budget(max_heap_allocs: 0)
+pub fn compare_str_lex(a: str, b: str) -> i32 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+        i += 1u64
+    }
+    if a.len() < b.len() { -1i32 } else if a.len() > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn rebuild_leaf_rows(mut sc: ConfigScreenState) needs { marrow.Core, marrow.Assets } {
+    let rows: Vec<LeafRowDisplay> = Vec.with_capacity<LeafRowDisplay>(sc.draft.leaf_settings.len())
+    let i: u64 = 0u64
+    while i < sc.draft.leaf_settings.len() {
+        let id: str = sc.draft.leaf_settings[i].block_id.clone()
+        let h: u64 = sc.draft.leaf_settings[i].block_hash
+        let key: str = block_description_key(id)
+        let lbl: str = localize_or(key, id)
+        let ns: str = identifier_namespace(id)
+        let mname: str = mod_name_for_ns(ns)
+        let sk: str = ascii_lower("${lbl} ${id} ${mname}")
+        rows.push(LeafRowDisplay {
+            entry_idx: i
+            block_hash: h
+            label: move lbl
+            search_key: move sk
+            mod_name: move mname
+        })
+        i += 1u64
+    }
+    // Insertion sort by localized label (matches upstream `TranslationComparator`).
+    let a: u64 = 1u64
+    while a < rows.len() {
+        let j: u64 = a
+        while j > 0u64 && compare_str_lex(rows[j - 1u64].label, rows[j].label) > 0i32 {
+            let tmp_prev: LeafRowDisplay = clone_leaf_row(rows[j - 1u64])
+            let tmp_cur: LeafRowDisplay = clone_leaf_row(rows[j])
+            rows[j - 1u64] = move tmp_cur
+            rows[j] = move tmp_prev
+            j -= 1u64
+        }
+        a += 1u64
+    }
+    sc.leaf_rows = move rows
+    sc.leaf_rows_dirty = false
+}
+
+priv fn clone_leaf_row(r: LeafRowDisplay) -> LeafRowDisplay {
+    LeafRowDisplay {
+        entry_idx: r.entry_idx
+        block_hash: r.block_hash
+        label: r.label.clone()
+        search_key: r.search_key.clone()
+        mod_name: r.mod_name.clone()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn snap_i(v: f32) -> f32 {
+    std.f32.floor(v)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn point_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
+    px >= r.x && py >= r.y && px < r.x + r.w && py < r.y + r.h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn row_visible(ry: f32, rh: f32, clip_r: marrow.Rect) -> bool {
+    ry + rh >= clip_r.y && ry <= clip_r.y + clip_r.h
+}
+
+priv fn draw_solid_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+}
+
+priv fn draw_border_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 2u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: marrow.SURF_FLAG_BORDER_ONLY
+        },
+    )
+}
+
+priv fn draw_clipped_label(th: kit_vanilla.VanillaTheme, id: str, text: str, x: f32, y: f32, max_w: f32, h: f32) needs { marrow.Ui } {
+    if max_w <= 4.0f32 { return }
+    marrow.Ui.push_clip(marrow.rect(x, y, max_w, h))
+    let ly: f32 = snap_i(y + (h - 9.0f32) * 0.5f32)
+    kit_vanilla.mc_label_sdk(th, id, text, x, ly)
+    marrow.Ui.pop_clip()
+}
+
+priv fn remove_str_at(mut xs: Vec<str>, idx: u64) {
+    if idx >= xs.len() { return }
+    let next: Vec<str> = Vec.with_capacity<str>(xs.len() - 1u64)
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i != idx {
+            next.push(xs[i].clone())
+        }
+        i += 1u64
+    }
+    xs = move next
+}
+
+priv fn render_toggle_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: bool,
+    def_val: bool,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) {
+        return (val, false)
+    }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    if hov {
+        draw_solid_rect(row_r, CFG_ROW_HOVER_RGBA)
+    } else if alt {
+        draw_solid_rect(row_r, CFG_ROW_ALT_RGBA)
+    }
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let btn_w: f32 = 44.0f32
+    let btn_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - btn_w), cy, btn_w, CFG_CTRL_H)
+    let lbl_w: f32 = btn_r.x - row_r.x - 8.0f32
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, lbl_w, row_r.h)
+
+    let next: bool = val
+    let state_lbl: str = if val { "ON" } else { "OFF" }
+    if kit_vanilla.mc_button_sdk(th, "${id}.btn", state_lbl, true, btn_r) {
+        next = !val
+    }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", next != def_val, rst_r) {
+        next = def_val
+    }
+    let lbl_hov: bool = hov && mx < btn_r.x
+    (next, lbl_hov)
+}
+
+priv fn render_slider_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val_text: str,
+    val: i32,
+    def_val: i32,
+    lo: i32,
+    hi: i32,
+    step: i32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (i32, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) {
+        return (val, false)
+    }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    if hov {
+        draw_solid_rect(row_r, CFG_ROW_HOVER_RGBA)
+    } else if alt {
+        draw_solid_rect(row_r, CFG_ROW_ALT_RGBA)
+    }
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let sw: f32 = if row_r.w > 260.0f32 { CFG_SLIDER_W } else { snap_i(row_r.w * 0.36f32) }
+    let sl_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - sw), cy, sw, CFG_CTRL_H)
+    let lbl_w: f32 = sl_r.x - row_r.x - 8.0f32
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, lbl_w, row_r.h)
+
+    let raw_next: f32 = kit_vanilla.mc_slider_sdk(
+        th, "${id}.sl", val_text, val.to_f32(), lo.to_f32(), hi.to_f32(), step.to_f32(), sl_r,
+    )
+    let next: i32 = clamp_i32(std.f32.floor(raw_next + 0.5f32).to_i32(), lo, hi)
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", next != def_val, rst_r) {
+        next = def_val
+    }
+    let lbl_hov: bool = hov && mx < sl_r.x
+    (next, lbl_hov)
+}
+
+priv fn render_float_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    mut text: str,
+    val: f32,
+    def_val: f32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (f32, bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) {
+        return (val, false, false)
+    }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    if hov {
+        draw_solid_rect(row_r, CFG_ROW_HOVER_RGBA)
+    } else if alt {
+        draw_solid_rect(row_r, CFG_ROW_ALT_RGBA)
+    }
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let box_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - CFG_FLOAT_W), cy, CFG_FLOAT_W, CFG_CTRL_H)
+    let lbl_w: f32 = box_r.x - row_r.x - 8.0f32
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, lbl_w, row_r.h)
+
+    let next: f32 = val
+    let res: marrow.InputResult = marrow.Ui.text_edit(
+        "${id}.in", text, format_f32_2dp(def_val), 12u32, box_r, marrow.EDIT_FLAG_SELECT_ALL_ON_FOCUS,
+    )
+    if res.changed {
+        text = res.value.clone()
+        if try_parse_f32(text) is .Some(parsed) {
+            if parsed >= 0.0f32 {
+                next = math.clamp_f32(parsed, 0.0f32, MAX_GLOBAL_FACTOR)
+            }
+        }
+    }
+    let valid: bool = if try_parse_f32(text) is .Some(p) { p >= 0.0f32 && p <= MAX_GLOBAL_FACTOR } else { false }
+    if !valid {
+        draw_border_1px(box_r, CFG_INVALID_BORDER_RGBA)
+    }
+    let is_mod: bool = abs_f32(next - def_val) >= 0.0001f32 || !valid
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", is_mod, rst_r) {
+        next = def_val
+        text = format_f32_2dp(def_val)
+    }
+    (next, res.focused, hov && mx < box_r.x)
+}
+
+priv fn render_section_header(th: kit_vanilla.VanillaTheme, id: str, title: str, x: f32, y: f32, w: f32, clip_r: marrow.Rect) needs { marrow.Ui } {
+    if !row_visible(y, CFG_SECTION_H, clip_r) { return }
+    draw_solid_rect(marrow.rect(x + 2.0f32, y + 1.0f32, w - 4.0f32, 1.0f32), CFG_SECTION_LINE_RGBA)
+    kit_vanilla.mc_label_styled_sdk(id, title, x + 4.0f32, snap_i(y + 4.0f32), 1.0f32, th.tokens.text_secondary, true)
+}
+
+priv fn render_string_set_section(
+    th: kit_vanilla.VanillaTheme,
+    prefix: str,
+    title: str,
+    placeholder: str,
+    is_spawner: bool,
+    mut entries: Vec<str>,
+    mut add_text: str,
+    x: f32,
+    y_in: f32,
+    w: f32,
+    clip_r: marrow.Rect,
+    mx: f32, my: f32, in_list: bool,
+) -> (f32, bool, bool, bool) needs { marrow.Ui } {
+    let y: f32 = y_in
+    let hdr_hov: bool = in_list && point_in_rect(mx, my, marrow.rect(x, y, w, CFG_SECTION_H))
+    render_section_header(th, "${prefix}.hdr", title, x, y, w, clip_r)
+    y += CFG_SECTION_H
+
+    let focused: bool = false
+    let added_any: bool = false
+    if row_visible(y, CFG_ADD_ROW_H, clip_r) {
+        let btn_w: f32 = 42.0f32
+        let box_r: marrow.Rect = marrow.rect(x + 4.0f32, snap_i(y + 3.0f32), w - btn_w - 12.0f32, CFG_CTRL_H)
+        let btn_r: marrow.Rect = marrow.rect(snap_i(x + w - btn_w - 2.0f32), snap_i(y + 3.0f32), btn_w, CFG_CTRL_H)
+        let res: marrow.InputResult = marrow.Ui.text_edit("${prefix}.add_in", add_text, placeholder, 160u32, box_r, 0u8)
+        if res.changed {
+            add_text = res.value.clone()
+        }
+        focused = res.focused
+        let trimmed: str = add_text.trim()
+        let valid: bool = if is_spawner {
+            is_valid_leaf_spawner(trimmed)
+        } else {
+            normalize_identifier(trimmed).len() > 0u64
+        }
+        if trimmed.len() > 0u64 && !valid {
+            draw_border_1px(box_r, CFG_INVALID_BORDER_RGBA)
+        }
+        let can_add: bool = valid && entries.len() < MAX_LIST_ENTRIES
+        if kit_vanilla.mc_button_sdk(th, "${prefix}.add_btn", "Add", can_add, btn_r) {
+            let val: str = if is_spawner { trimmed } else { normalize_identifier(trimmed) }
+            if !vec_contains_str(entries.view_of(), val) {
+                entries.push(move val)
+                added_any = true
+            }
+            add_text = ""
+        }
+    }
+    y += CFG_ADD_ROW_H
+
+    if entries.len() == 0u64 {
+        if row_visible(y, CFG_LIST_ROW_H, clip_r) {
+            kit_vanilla.mc_label_styled_sdk("${prefix}.empty", "(none)", x + 8.0f32, snap_i(y + 4.0f32), 1.0f32, th.tokens.text_muted, true)
+        }
+        y += CFG_LIST_ROW_H
+        return (y, focused, hdr_hov, added_any)
+    }
+
+    let rm_idx: u64 = entries.len()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if row_visible(y, CFG_LIST_ROW_H, clip_r) {
+            let rr: marrow.Rect = marrow.rect(x, y, w, CFG_LIST_ROW_H)
+            if in_list && point_in_rect(mx, my, rr) {
+                draw_solid_rect(rr, CFG_ROW_HOVER_RGBA)
+            } else if (i % 2u64) == 1u64 {
+                draw_solid_rect(rr, CFG_ROW_ALT_RGBA)
+            }
+            let del_r: marrow.Rect = marrow.rect(snap_i(x + w - CFG_RESET_W - 2.0f32), snap_i(y + 2.0f32), CFG_RESET_W, 14.0f32)
+            draw_clipped_label(th, "${prefix}.item.${i}", entries[i], x + 8.0f32, y, del_r.x - x - 12.0f32, CFG_LIST_ROW_H)
+            if kit_vanilla.mc_button_sdk(th, "${prefix}.del.${i}", "x", true, del_r) {
+                rm_idx = i
+            }
+        }
+        y += CFG_LIST_ROW_H
+        i += 1u64
+    }
+    if rm_idx < entries.len() {
+        remove_str_at(mut entries, rm_idx)
+    }
+    (y, focused, hdr_hov, added_any)
+}
+
+priv fn string_set_height(count: u64) -> f32 {
+    let rows: u64 = if count == 0u64 { 1u64 } else { count }
+    CFG_SECTION_H + CFG_ADD_ROW_H + rows.to_f32() * CFG_LIST_ROW_H
+}
+
+priv fn tab_content_height(sc: ConfigScreenState, query_lower: str) -> f32 {
+    if sc.active_tab == TAB_GENERAL {
+        // 12 option rows + windlessDimensions section + padding
+        8.0f32 + 12.0f32 * CFG_ROW_H + 4.0f32 + string_set_height(sc.draft.windless_dimensions.len())
+    } else if sc.active_tab == TAB_EXPERIMENTAL {
+        // 6 option rows + leafSpawners section + padding
+        8.0f32 + 6.0f32 * CFG_ROW_H + 4.0f32 + string_set_height(sc.draft.leaf_spawners.len())
+    } else {
+        let h: f32 = 8.0f32
+        let matched: u64 = 0u64
+        let i: u64 = 0u64
+        while i < sc.leaf_rows.len() {
+            if query_lower.len() == 0u64 || sc.leaf_rows[i].search_key.contains(query_lower) {
+                matched += 1u64
+                h += CFG_ROW_H
+                if sc.expanded_leaf_hash != 0u64 && sc.leaf_rows[i].block_hash == sc.expanded_leaf_hash {
+                    h += CFG_LEAF_SUB_H
+                }
+            }
+            i += 1u64
+        }
+        if matched == 0u64 { h + CFG_ROW_H } else { h }
+    }
+}
+
+priv fn render_general_tab(
+    th: kit_vanilla.VanillaTheme,
+    mut sc: ConfigScreenState,
+    x: f32, w: f32, start_y: f32,
+    clip_r: marrow.Rect,
+    mx: f32, my: f32, in_list: bool,
+) -> (bool, str, str) needs { marrow.Ui, marrow.Assets } {
+    let y: f32 = start_y
+    let tt: str = ""
+    let tb: str = ""
+
+    let l_en: str = localize_or("text.autoconfig.fallingleaves2.option.enabled", "Enabled")
+    let (v_en, _h0): (bool, bool) = render_toggle_row(th, "fl.g.en", l_en, sc.draft.enabled, true, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.enabled = v_en; y += CFG_ROW_H
+
+    let l_av: str = localize_or("text.autoconfig.fallingleaves2.option.alwaysUseVanillaParticles", "Always Use \"Vanilla\" Particles")
+    let (v_av, h_av): (bool, bool) = render_toggle_row(th, "fl.g.av", l_av, sc.draft.always_use_vanilla_particles, false, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.always_use_vanilla_particles = v_av; y += CFG_ROW_H
+    if h_av { tt = l_av; tb = localize_or("text.autoconfig.fallingleaves2.option.alwaysUseVanillaParticles.@Tooltip", "Vanilla particles ignore size, lifespan, free space, and wind.") }
+
+    let l_vt: str = localize_or("text.autoconfig.fallingleaves2.option.useVanillaTextures", "Use Vanilla Textures")
+    let (v_vt, h_vt): (bool, bool) = render_toggle_row(th, "fl.g.vt", l_vt, sc.draft.use_vanilla_textures, false, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.use_vanilla_textures = v_vt; y += CFG_ROW_H
+    if h_vt { tt = l_vt; tb = localize_or("text.autoconfig.fallingleaves2.option.useVanillaTextures.@Tooltip", "Applies to the Regular particle implementation.") }
+
+    let l_sz: str = localize_or("text.autoconfig.fallingleaves2.option.leafSize", "Leaf Size")
+    let (v_sz, _h3): (i32, bool) = render_slider_row(th, "fl.g.sz", l_sz, format_i32_cfg(sc.draft.leaf_size), sc.draft.leaf_size, DEFAULT_LEAF_SIZE, MIN_LEAF_SIZE, MAX_LEAF_SIZE, 1i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.leaf_size = v_sz; y += CFG_ROW_H
+
+    let l_lf: str = localize_or("text.autoconfig.fallingleaves2.option.leafLifespan", "Leaf Life Span (in Ticks)")
+    let (v_lf, h_lf): (i32, bool) = render_slider_row(th, "fl.g.lf", l_lf, "${sc.draft.leaf_lifespan} t", sc.draft.leaf_lifespan, DEFAULT_LEAF_LIFESPAN, MIN_LEAF_LIFESPAN, MAX_LEAF_LIFESPAN, 10i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.leaf_lifespan = v_lf; y += CFG_ROW_H
+    if h_lf { tt = l_lf; tb = localize_or("text.autoconfig.fallingleaves2.option.leafLifespan.@Tooltip", "20 ticks are roughly 1 second") }
+
+    let l_sr: str = localize_or("text.autoconfig.fallingleaves2.option.leafSpawnRate", "Leaf Spawn Rate")
+    let (v_sr, h_sr): (i32, bool) = render_slider_row(th, "fl.g.sr", l_sr, format_i32_cfg(sc.draft.leaf_spawn_rate), sc.draft.leaf_spawn_rate, DEFAULT_LEAF_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE, 1i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.leaf_spawn_rate = v_sr; y += CFG_ROW_H
+    if h_sr { tt = l_sr; tb = localize_or("text.autoconfig.fallingleaves2.option.leafSpawnRate.@Tooltip", "How many leaves spawn over time") }
+
+    let l_cr: str = localize_or("text.autoconfig.fallingleaves2.option.coniferLeafSpawnRate", "Conifer Leaf Spawn Rate")
+    let (v_cr, h_cr): (i32, bool) = render_slider_row(th, "fl.g.cr", l_cr, format_i32_cfg(sc.draft.conifer_leaf_spawn_rate), sc.draft.conifer_leaf_spawn_rate, DEFAULT_CONIFER_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE, 1i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.conifer_leaf_spawn_rate = v_cr; y += CFG_ROW_H
+    if h_cr { tt = l_cr; tb = localize_or("text.autoconfig.fallingleaves2.option.coniferLeafSpawnRate.@Tooltip", "How many conifer leaves spawn over time") }
+
+    let l_sn: str = localize_or("text.autoconfig.fallingleaves2.option.snowflakeSpawnRate", "Snowflake Spawn Rate")
+    let (v_sn, h_sn): (i32, bool) = render_slider_row(th, "fl.g.sn", l_sn, format_i32_cfg(sc.draft.snowflake_spawn_rate), sc.draft.snowflake_spawn_rate, DEFAULT_SNOWFLAKE_SPAWN_RATE, MIN_SPAWN_RATE, MAX_SPAWN_RATE, 1i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.snowflake_spawn_rate = v_sn; y += CFG_ROW_H
+    if h_sn { tt = l_sn; tb = localize_or("text.autoconfig.fallingleaves2.option.snowflakeSpawnRate.@Tooltip", "How many snowflakes fall from snowy trees over time") }
+
+    let l_pp: str = localize_or("text.autoconfig.fallingleaves2.option.dropFromPlayerPlacedBlocks", "Drop from player-placed blocks?")
+    let (v_pp, _h8): (bool, bool) = render_toggle_row(th, "fl.g.pp", l_pp, sc.draft.drop_from_player_placed_blocks, true, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.drop_from_player_placed_blocks = v_pp; y += CFG_ROW_H
+
+    let l_bh: str = localize_or("text.autoconfig.fallingleaves2.option.leavesOnBlockHit", "Drop leaves when hitting a block?")
+    let (v_bh, _h9): (bool, bool) = render_toggle_row(th, "fl.g.bh", l_bh, sc.draft.leaves_on_block_hit, true, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.leaves_on_block_hit = v_bh; y += CFG_ROW_H
+
+    let l_fs: str = localize_or("text.autoconfig.fallingleaves2.option.minimumFreeSpaceBelow", "Needed vertical space (half-blocks)")
+    let (v_fs, h_fs): (i32, bool) = render_slider_row(th, "fl.g.fs", l_fs, format_i32_cfg(sc.draft.minimum_free_space_below), sc.draft.minimum_free_space_below, DEFAULT_FREE_SPACE, MIN_FREE_SPACE, MAX_FREE_SPACE, 1i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.minimum_free_space_below = v_fs; y += CFG_ROW_H
+    if h_fs { tt = l_fs; tb = localize_or("text.autoconfig.fallingleaves2.option.minimumFreeSpaceBelow.@Tooltip", "Leaves only fall if there is enough free space below") }
+
+    let l_we: str = localize_or("text.autoconfig.fallingleaves2.option.windEnabled", "Enable Wind?")
+    let (v_we, h_we): (bool, bool) = render_toggle_row(th, "fl.g.we", l_we, sc.draft.wind_enabled, true, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.wind_enabled = v_we; y += CFG_ROW_H
+    if h_we { tt = l_we; tb = localize_or("text.autoconfig.fallingleaves2.option.windEnabled.@Tooltip", "Allows stronger WINDY and STORMY wind states") }
+
+    let l_wd: str = localize_or("text.autoconfig.fallingleaves2.option.windlessDimensions", "Windless Dimensions")
+    y += 4.0f32
+    let (_y2, foc, _hh, _ad): (f32, bool, bool, bool) = render_string_set_section(
+        th, "fl.g.wd", l_wd, "minecraft:the_nether", false,
+        mut sc.draft.windless_dimensions, mut sc.add_dim_text,
+        x, y, w, clip_r, mx, my, in_list,
+    )
+    (foc, tt, tb)
+}
+
+priv fn render_leaves_tab(
+    th: kit_vanilla.VanillaTheme,
+    mut sc: ConfigScreenState,
+    query_lower: str,
+    x: f32, w: f32, start_y: f32,
+    clip_r: marrow.Rect,
+    mx: f32, my: f32, in_list: bool,
+) -> (str, str) needs { marrow.Ui, marrow.Assets } {
+    let impl_opts: [str; 4] = [
+        localize_or("config.fallingleaves2.particle_implementation.VANILLA", "Vanilla"),
+        localize_or("config.fallingleaves2.particle_implementation.REGULAR", "Regular"),
+        localize_or("config.fallingleaves2.particle_implementation.CONIFER", "Conifer"),
+        localize_or("config.fallingleaves2.particle_implementation.CHERRY", "Cherry"),
+    ]
+    let l_impl: str = localize_or("config.fallingleaves2.particle_implementation", "Particle Implementation")
+    let l_rate: str = localize_or("config.fallingleaves2.spawn_rate_factor", "Spawn Rate Multiplier")
+    let l_con: str = localize_or("config.fallingleaves2.is_conifer", "Are these conifer leaves?")
+    let l_brk: str = localize_or("config.fallingleaves2.spawn_breaking_leaves", "Drop leaves when hit or decaying?")
+
+    let tt: str = ""
+    let tb: str = ""
+    let y: f32 = start_y
+    let shown: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sc.leaf_rows.len() {
+        let matches: bool = query_lower.len() == 0u64 || sc.leaf_rows[i].search_key.contains(query_lower)
+        if matches {
+            let eidx: u64 = sc.leaf_rows[i].entry_idx
+            if eidx < sc.draft.leaf_settings.len() {
+                let bh: u64 = sc.leaf_rows[i].block_hash
+                let expanded: bool = sc.expanded_leaf_hash != 0u64 && sc.expanded_leaf_hash == bh
+                let is_def: bool = sc.draft.leaf_settings[eidx].is_default()
+                let bid: str = sc.draft.leaf_settings[eidx].block_id.clone()
+                let base_lbl: str = sc.leaf_rows[i].label.clone()
+                let mname: str = sc.leaf_rows[i].mod_name.clone()
+
+                if row_visible(y, CFG_ROW_H, clip_r) {
+                    let rr: marrow.Rect = marrow.rect(x, y, w, CFG_ROW_H)
+                    let hov: bool = in_list && point_in_rect(mx, my, rr)
+                    if expanded {
+                        draw_solid_rect(rr, CFG_ROW_EXPANDED_RGBA)
+                    } else if hov {
+                        draw_solid_rect(rr, CFG_ROW_HOVER_RGBA)
+                    } else if (shown % 2u64) == 1u64 {
+                        draw_solid_rect(rr, CFG_ROW_ALT_RGBA)
+                    }
+                    let cy: f32 = snap_i(y + (CFG_ROW_H - CFG_CTRL_H) * 0.5f32)
+                    let rst_r: marrow.Rect = marrow.rect(snap_i(x + w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+                    let hdr_r: marrow.Rect = marrow.rect(x, y, rst_r.x - x - 4.0f32, CFG_ROW_H)
+
+                    let chev: str = if expanded { "v " } else { "> " }
+                    let star: str = if is_def { "" } else { "*" }
+                    let full_lbl: str = "${chev}${base_lbl}${star}"
+                    let cur_im: ParticleImplementation = sc.draft.leaf_settings[eidx].particle_implementation
+                    let pct: i32 = std.f32.floor(sc.draft.leaf_settings[eidx].spawn_rate_factor * 100.0f32 + 0.5f32).to_i32()
+                    let im_short: str = impl_opts[impl_to_u32(cur_im).to_u64()].clone()
+                    let pct_str: str = "${pct}%"
+                    let sum_w: f32 = 96.0f32
+                    let pct_w: f32 = marrow.Ui.measure_text(pct_str, 0u8, 1.0f32, 0u8)
+
+                    let inter: marrow.Interaction = marrow.Ui.sense("fl.l.hdr.${eidx}", marrow.UiRole.Button, full_lbl, hdr_r)
+                    if inter.clicked {
+                        sc.expanded_leaf_hash = if expanded { 0u64 } else { bh }
+                    }
+                    draw_clipped_label(th, "fl.l.lbl.${eidx}", full_lbl, x + 4.0f32, y, hdr_r.w - sum_w - 8.0f32, CFG_ROW_H)
+                    let ly_s: f32 = snap_i(y + (CFG_ROW_H - 9.0f32) * 0.5f32)
+                    kit_vanilla.mc_label_styled_sdk(
+                        "fl.l.sum.${eidx}", im_short,
+                        snap_i(hdr_r.x + hdr_r.w - sum_w),
+                        ly_s, 1.0f32, th.tokens.text_secondary, true,
+                    )
+                    kit_vanilla.mc_label_styled_sdk(
+                        "fl.l.pct.${eidx}", pct_str,
+                        snap_i(hdr_r.x + hdr_r.w - pct_w - 4.0f32),
+                        ly_s, 1.0f32, th.tokens.text_secondary, true,
+                    )
+                    if kit_vanilla.mc_button_sdk(th, "fl.l.rst.${eidx}", "R", !is_def, rst_r) {
+                        sc.draft.leaf_settings[eidx] = LeafSettingsEntry.for_block(bid)
+                    }
+                    if hov && mx < rst_r.x {
+                        tt = base_lbl.clone()
+                        tb = "${mname}\n${bid}"
+                    }
+                }
+                y += CFG_ROW_H
+
+                if expanded {
+                    let sx: f32 = x + 12.0f32
+                    let sw: f32 = w - 12.0f32
+                    if row_visible(y, CFG_LEAF_SUB_H, clip_r) {
+                        draw_solid_rect(marrow.rect(x + 4.0f32, y, w - 6.0f32, CFG_LEAF_SUB_H - 2.0f32), CFG_SUB_BG_RGBA)
+                    }
+                    let sy: f32 = y + 2.0f32
+
+                    // 1. Particle Implementation cycle button
+                    if row_visible(sy, CFG_ROW_H, clip_r) {
+                        let rr: marrow.Rect = marrow.rect(sx, sy, sw, CFG_ROW_H)
+                        let cy: f32 = snap_i(sy + (CFG_ROW_H - CFG_CTRL_H) * 0.5f32)
+                        let rst_r: marrow.Rect = marrow.rect(snap_i(sx + sw - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+                        let cyc_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - CFG_CYCLE_W), cy, CFG_CYCLE_W, CFG_CTRL_H)
+                        draw_clipped_label(th, "fl.l.im.lbl.${eidx}", l_impl, sx + 4.0f32, sy, cyc_r.x - sx - 8.0f32, CFG_ROW_H)
+                        let cur_u: u32 = impl_to_u32(sc.draft.leaf_settings[eidx].particle_implementation)
+                        let next_u: u32 = kit_vanilla.mc_cycle_button_sdk(th, "fl.l.im.cyc.${eidx}", "", impl_opts, cur_u, cyc_r)
+                        sc.draft.leaf_settings[eidx].particle_implementation = impl_from_u32(next_u)
+                        let def_im: ParticleImplementation = default_implementation(bid)
+                        if kit_vanilla.mc_button_sdk(th, "fl.l.im.rst.${eidx}", "R", sc.draft.leaf_settings[eidx].particle_implementation != def_im, rst_r) {
+                            sc.draft.leaf_settings[eidx].particle_implementation = def_im
+                        }
+                        if in_list && point_in_rect(mx, my, rr) && mx < cyc_r.x {
+                            tt = l_impl.clone()
+                            tb = localize_or("config.fallingleaves2.particle_implementation.@Tooltip", "Vanilla, Regular, Conifer, or Cherry.")
+                        }
+                    }
+                    sy += CFG_ROW_H
+
+                    // 2. Spawn Rate Multiplier slider (0%..1500%, step 10%)
+                    let cur_step: i32 = clamp_i32(std.f32.floor(sc.draft.leaf_settings[eidx].spawn_rate_factor * 10.0f32 + 0.5f32).to_i32(), 0i32, 150i32)
+                    let def_step: i32 = clamp_i32(std.f32.floor(default_spawn_rate_factor(bid) * 10.0f32 + 0.5f32).to_i32(), 0i32, 150i32)
+                    let (next_step, h_rt): (i32, bool) = render_slider_row(
+                        th, "fl.l.rt.${eidx}", l_rate, "${cur_step * 10i32}%",
+                        cur_step, def_step, 0i32, 150i32, 1i32,
+                        marrow.rect(sx, sy, sw, CFG_ROW_H), clip_r, false, mx, my, in_list,
+                    )
+                    if next_step != cur_step {
+                        sc.draft.leaf_settings[eidx].spawn_rate_factor = (next_step * 10i32).to_f32() / 100.0f32
+                    }
+                    if h_rt {
+                        tt = l_rate.clone()
+                        tb = localize_or("config.fallingleaves2.spawn_rate_factor.@Tooltip", "0% turns spawning off, 100% means base spawn rate")
+                    }
+                    sy += CFG_ROW_H
+
+                    // 3. isConiferBlock toggle
+                    let (v_con, _hc): (bool, bool) = render_toggle_row(
+                        th, "fl.l.con.${eidx}", l_con,
+                        sc.draft.leaf_settings[eidx].is_conifer_block, is_conifer_default(bid),
+                        marrow.rect(sx, sy, sw, CFG_ROW_H), clip_r, true, mx, my, in_list,
+                    )
+                    sc.draft.leaf_settings[eidx].is_conifer_block = v_con
+                    sy += CFG_ROW_H
+
+                    // 4. spawnBreakingLeaves toggle
+                    let (v_brk, _hb): (bool, bool) = render_toggle_row(
+                        th, "fl.l.brk.${eidx}", l_brk,
+                        sc.draft.leaf_settings[eidx].spawn_breaking_leaves, default_spawn_breaking_leaves(bid),
+                        marrow.rect(sx, sy, sw, CFG_ROW_H), clip_r, false, mx, my, in_list,
+                    )
+                    sc.draft.leaf_settings[eidx].spawn_breaking_leaves = v_brk
+
+                    y += CFG_LEAF_SUB_H
+                }
+                shown += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if shown == 0u64 {
+        kit_vanilla.mc_label_styled_sdk("fl.l.empty", "No matching leaf blocks", x + 6.0f32, snap_i(start_y + 4.0f32), 1.0f32, th.tokens.text_muted, true)
+    }
+    (tt, tb)
+}
+
+priv fn render_experimental_tab(
+    th: kit_vanilla.VanillaTheme,
+    mut sc: ConfigScreenState,
+    x: f32, w: f32, start_y: f32,
+    clip_r: marrow.Rect,
+    mx: f32, my: f32, in_list: bool,
+) -> (bool, str, str) needs { marrow.Ui, marrow.Assets } {
+    let y: f32 = start_y
+    let foc: bool = false
+    let tt: str = ""
+    let tb: str = ""
+
+    let l_fa: str = localize_or("text.autoconfig.fallingleaves2.option.fallSpawnRateFactor", "Fall Spawn Rate Multiplier")
+    let (v_fa, f_fa, h_fa): (f32, bool, bool) = render_float_row(th, "fl.e.fa", l_fa, mut sc.fall_text, sc.draft.fall_spawn_rate_factor, DEFAULT_FALL_FACTOR, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.fall_spawn_rate_factor = v_fa; if f_fa { foc = true }; y += CFG_ROW_H
+    if h_fa { tt = l_fa; tb = localize_or("text.autoconfig.fallingleaves2.option.fallSpawnRateFactor.@Tooltip", "For season mods (inactive in upstream 2.0.9)") }
+
+    let l_wi: str = localize_or("text.autoconfig.fallingleaves2.option.winterSpawnRateFactor", "Winter Spawn Rate Multiplier")
+    let (v_wi, f_wi, h_wi): (f32, bool, bool) = render_float_row(th, "fl.e.wi", l_wi, mut sc.winter_text, sc.draft.winter_spawn_rate_factor, DEFAULT_WINTER_FACTOR, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.winter_spawn_rate_factor = v_wi; if f_wi { foc = true }; y += CFG_ROW_H
+    if h_wi { tt = l_wi; tb = localize_or("text.autoconfig.fallingleaves2.option.winterSpawnRateFactor.@Tooltip", "For season mods (inactive in upstream 2.0.9)") }
+
+    let l_rad: str = localize_or("text.autoconfig.fallingleaves2.option.startingSpawnRadius", "Minimal Spawn Radius")
+    let (v_rad, h_rad): (i32, bool) = render_slider_row(th, "fl.e.rad", l_rad, format_i32_cfg(sc.draft.starting_spawn_radius), sc.draft.starting_spawn_radius, DEFAULT_STARTING_RADIUS, MIN_STARTING_RADIUS, MAX_STARTING_RADIUS, 1i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.starting_spawn_radius = v_rad; y += CFG_ROW_H
+    if h_rad { tt = l_rad; tb = localize_or("text.autoconfig.fallingleaves2.option.startingSpawnRadius.@Tooltip", "Leaves will not spawn inside this radius around the player.") }
+
+    let l_df: str = localize_or("text.autoconfig.fallingleaves2.option.decaySpawnRateFactor", "Decaying Leaf Spawn Rate Multiplier")
+    let (v_df, f_df, h_df): (f32, bool, bool) = render_float_row(th, "fl.e.df", l_df, mut sc.decay_text, sc.draft.decay_spawn_rate_factor, DEFAULT_DECAY_FACTOR, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.decay_spawn_rate_factor = v_df; if f_df { foc = true }; y += CFG_ROW_H
+    if h_df { tt = l_df; tb = localize_or("text.autoconfig.fallingleaves2.option.decaySpawnRateFactor.@Tooltip", "Adjusts the spawn rate of leaves about to decay.") }
+
+    let l_md: str = localize_or("text.autoconfig.fallingleaves2.option.maxDecayLeaves", "Decayed Leaf Max. Spawn Count")
+    let (v_md, h_md): (i32, bool) = render_slider_row(th, "fl.e.md", l_md, format_i32_cfg(sc.draft.max_decay_leaves), sc.draft.max_decay_leaves, DEFAULT_MAX_DECAY_LEAVES, MIN_MAX_DECAY_LEAVES, MAX_MAX_DECAY_LEAVES, 1i32, marrow.rect(x, y, w, CFG_ROW_H), clip_r, false, mx, my, in_list)
+    sc.draft.max_decay_leaves = v_md; y += CFG_ROW_H
+    if h_md {
+        let t0: str = localize_or("text.autoconfig.fallingleaves2.option.maxDecayLeaves.@Tooltip[0]", "When a leaf block decays it spawns some leaves.")
+        let t1: str = localize_or("text.autoconfig.fallingleaves2.option.maxDecayLeaves.@Tooltip[1]", "Only works in singleplayer.")
+        tt = l_md; tb = "${t0}\n${t1}"
+    }
+
+    let l_rp: str = localize_or("text.autoconfig.fallingleaves2.option.registerParticles", "Register Leaf Particles")
+    let (v_rp, h_rp): (bool, bool) = render_toggle_row(th, "fl.e.rp", l_rp, sc.draft.register_particles, true, marrow.rect(x, y, w, CFG_ROW_H), clip_r, true, mx, my, in_list)
+    sc.draft.register_particles = v_rp; y += CFG_ROW_H
+    if h_rp { tt = l_rp; tb = localize_or("text.autoconfig.fallingleaves2.option.registerParticles.@Tooltip", "Allows /particle fallingleaves:* in singleplayer.") }
+
+    let l_sp: str = localize_or("text.autoconfig.fallingleaves2.option.leafSpawners", "Additional block states that drop leaves")
+    y += 4.0f32
+    let (_y2, f_sp, h_sp, added): (f32, bool, bool, bool) = render_string_set_section(
+        th, "fl.e.sp", l_sp, "minecraft:pink_wool or minecraft:bamboo[leaves=large]", true,
+        mut sc.draft.leaf_spawners, mut sc.add_spawner_text,
+        x, y, w, clip_r, mx, my, in_list,
+    )
+    if f_sp { foc = true }
+    if added {
+        let si: u64 = 0u64
+        while si < sc.draft.leaf_spawners.len() {
+            if parse_leaf_spawner(sc.draft.leaf_spawners[si]) is .Some(spec) {
+                let _e: Option<u64> = sc.draft.ensure_leaf_entry(spec.block_id)
+            }
+            si += 1u64
+        }
+        sc.leaf_rows_dirty = true
+    }
+    if h_sp {
+        tt = l_sp
+        tb = localize_or("text.autoconfig.fallingleaves2.option.leafSpawners.@Tooltip[0]", "E.g. minecraft:pink_wool or minecraft:bamboo[leaves=large].")
+    }
+    (foc, tt, tb)
+}
+
+/// Renders one frame of the native 3-tab Falling Leaves config screen.
+pub fn render_config_screen(mut screen: ConfigScreenState, high_contrast: bool) -> ConfigScreenAction needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw < 160.0f32 || vh < 120.0f32 {
+        return .None
+    }
+    if screen.leaf_rows_dirty {
+        rebuild_leaf_rows(mut screen)
+    }
+
+    let th: kit_vanilla.VanillaTheme = if high_contrast {
+        kit_vanilla.VanillaTheme.high_contrast()
+    } else {
+        kit_vanilla.VanillaTheme.dark()
+    }
+    marrow.Ui.push_layer(marrow.UiLayer.Popover)
+
+    let full_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, vw, vh)
+    draw_solid_rect(full_r, CFG_BACKDROP_RGBA)
+    let _bg: marrow.Interaction = marrow.Ui.sense("fl.cfg.backdrop", marrow.UiRole.Panel, "", full_r)
+    marrow.Ui.capture_mouse()
+
+    let panel_w: f32 = snap_i(math.clamp_f32(vw - 24.0f32, 260.0f32, CFG_PANEL_MAX_W))
+    let max_avail_h: f32 = vh - CFG_TAB_H - 16.0f32
+    let panel_h: f32 = snap_i(math.clamp_f32(max_avail_h, 140.0f32, CFG_PANEL_MAX_H))
+    let total_h: f32 = panel_h + CFG_TAB_H
+    let panel_x: f32 = snap_i((vw - panel_w) * 0.5f32)
+    let top_y: f32 = snap_i((vh - total_h) * 0.5f32)
+    let panel_y: f32 = top_y + CFG_TAB_H
+    let panel_r: marrow.Rect = marrow.rect(panel_x, panel_y, panel_w, panel_h)
+    let tab_r: marrow.Rect = marrow.rect(panel_x + 6.0f32, top_y, panel_w - 12.0f32, CFG_TAB_H)
+
+    marrow.Ui.r#region("fl.cfg.panel_region", marrow.rect(panel_x, top_y, panel_w, total_h), true)
+
+    let title: str = localize_or("text.autoconfig.fallingleaves2.title", "Falling Leaves")
+    kit_vanilla.container_panel_sdk(th, "fl.cfg.panel", title, panel_r)
+
+    let tab_labels: [str; 3] = [
+        localize_or("text.autoconfig.fallingleaves2.category.fallingleaves.general", "General"),
+        localize_or("text.autoconfig.fallingleaves2.category.fallingleaves.leafsettings", "Leaf Block Settings"),
+        localize_or("text.autoconfig.fallingleaves2.category.fallingleaves.experimental", "Experimental"),
+    ]
+    let next_tab: u32 = kit_vanilla.mc_tabs_sdk(th, "fl.cfg.tab", tab_labels, screen.active_tab, tab_r)
+    if next_tab != screen.active_tab {
+        screen.active_tab = next_tab
+        screen.scroll_y = 0.0f32
+        screen.any_input_focused = false
+        marrow.Ui.set_scroll_offset("fl.cfg.scroll", 0.0f32)
+        marrow.Ui.set_focus(0u64)
+    }
+
+    let focused: bool = false
+    let well_top: f32 = panel_y + CFG_HEADER_H
+    let well_h: f32 = panel_h - CFG_HEADER_H - CFG_FOOTER_H
+
+    if screen.active_tab == TAB_LEAVES {
+        let clr_w: f32 = 18.0f32
+        let has_q: bool = screen.search_text.len() > 0u64
+        let sb_w: f32 = panel_w - CFG_PAD * 2.0f32 - (if has_q { clr_w + 4.0f32 } else { 0.0f32 })
+        let sb_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, well_top + 1.0f32, sb_w, CFG_CTRL_H)
+        let sres: marrow.InputResult = marrow.Ui.text_edit("fl.cfg.search", screen.search_text, "Search leaf blocks...", 64u32, sb_r, 0u8)
+        if sres.changed {
+            screen.search_text = sres.value.clone()
+            screen.scroll_y = 0.0f32
+            marrow.Ui.set_scroll_offset("fl.cfg.scroll", 0.0f32)
+        }
+        if sres.focused { focused = true }
+        if has_q {
+            let clr_r: marrow.Rect = marrow.rect(panel_x + panel_w - CFG_PAD - clr_w, well_top + 1.0f32, clr_w, CFG_CTRL_H)
+            if kit_vanilla.mc_button_sdk(th, "fl.cfg.search_clr", "x", true, clr_r) {
+                screen.search_text = ""
+                screen.scroll_y = 0.0f32
+                marrow.Ui.set_scroll_offset("fl.cfg.scroll", 0.0f32)
+            }
+        }
+        well_top += CFG_SEARCH_BAR_H
+        well_h -= CFG_SEARCH_BAR_H
+    }
+
+    let query_lower: str = if screen.active_tab == TAB_LEAVES { ascii_lower(screen.search_text.trim()) } else { "" }
+    let well_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, well_top, panel_w - CFG_PAD * 2.0f32, well_h)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "fl.cfg.well", well_r)
+
+    let content_h: f32 = tab_content_height(screen, query_lower)
+    let needs_scroll: bool = content_h > inner.h
+    let list_w: f32 = if needs_scroll { inner.w - CFG_SCROLLBAR_W - 2.0f32 } else { inner.w }
+    let list_r: marrow.Rect = marrow.rect(inner.x, inner.y, list_w, inner.h)
+
+    if needs_scroll {
+        let wheel_y: f32 = marrow.Ui.scroll_offset("fl.cfg.scroll", inner, content_h, inner.h, 18.0f32)
+        let track_r: marrow.Rect = marrow.rect(inner.x + inner.w - CFG_SCROLLBAR_W, inner.y, CFG_SCROLLBAR_W, inner.h)
+        let next_y: f32 = kit_vanilla.mc_scrollbar_sdk(th, "fl.cfg.scrollbar", track_r, inner.h, content_h, wheel_y)
+        if next_y != wheel_y {
+            marrow.Ui.set_scroll_offset("fl.cfg.scroll", next_y)
+        }
+        screen.scroll_y = next_y
+    } else {
+        screen.scroll_y = 0.0f32
+    }
+
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let in_list: bool = point_in_rect(mx, my, list_r)
+
+    marrow.Ui.push_clip(list_r)
+    let row_x: f32 = snap_i(list_r.x + 2.0f32)
+    let row_w: f32 = snap_i(list_r.w - 4.0f32)
+    let start_y: f32 = snap_i(list_r.y + 4.0f32 - screen.scroll_y)
+
+    let tip_title: str = ""
+    let tip_body: str = ""
+    if screen.active_tab == TAB_GENERAL {
+        let (f, tt, tb): (bool, str, str) = render_general_tab(th, mut screen, row_x, row_w, start_y, list_r, mx, my, in_list)
+        if f { focused = true }
+        tip_title = tt; tip_body = tb
+    } else if screen.active_tab == TAB_LEAVES {
+        let (tt, tb): (str, str) = render_leaves_tab(th, mut screen, query_lower, row_x, row_w, start_y, list_r, mx, my, in_list)
+        tip_title = tt; tip_body = tb
+    } else {
+        let (f, tt, tb): (bool, str, str) = render_experimental_tab(th, mut screen, row_x, row_w, start_y, list_r, mx, my, in_list)
+        if f { focused = true }
+        tip_title = tt; tip_body = tb
+    }
+    screen.any_input_focused = focused
+    marrow.Ui.pop_clip()
+
+    let btn_y: f32 = snap_i(panel_y + panel_h - 23.0f32)
+    let btn_h: f32 = 18.0f32
+    let reset_w: f32 = 68.0f32
+    let cancel_w: f32 = 68.0f32
+    let done_w: f32 = 76.0f32
+    let gap: f32 = 4.0f32
+
+    let reset_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, btn_y, reset_w, btn_h)
+    let done_r: marrow.Rect = marrow.rect(panel_x + panel_w - CFG_PAD - done_w, btn_y, done_w, btn_h)
+    let cancel_r: marrow.Rect = marrow.rect(done_r.x - gap - cancel_w, btn_y, cancel_w, btn_h)
+
+    let can_reset: bool = !config_is_default(screen.draft)
+    let reset_lbl: str = localize_or("controls.reset", "Reset")
+    let cancel_lbl: str = localize_or("gui.cancel", "Cancel")
+    let done_lbl: str = localize_or("gui.done", "Done")
+
+    if kit_vanilla.mc_button_sdk(th, "fl.cfg.reset", reset_lbl, can_reset, reset_r) {
+        // Preserve discovered modded leaf IDs at their defaults when resetting.
+        let fresh: Config = Config.defaults()
+        let ri: u64 = 0u64
+        while ri < screen.draft.leaf_settings.len() {
+            let _e: Option<u64> = fresh.ensure_leaf_entry(screen.draft.leaf_settings[ri].block_id)
+            ri += 1u64
+        }
+        screen.sync_from_config(fresh)
+        screen.any_input_focused = false
+        marrow.Ui.set_focus(0u64)
+    }
+
+    let action: ConfigScreenAction = .None
+    if kit_vanilla.mc_button_sdk(th, "fl.cfg.cancel", cancel_lbl, true, cancel_r) {
+        action = .CancelAndClose
+    }
+    if kit_vanilla.mc_button_sdk(th, "fl.cfg.done", done_lbl, true, done_r) {
+        action = .SaveAndClose
+    }
+
+    if tip_title.len() > 0u64 && tip_body.len() > 0u64 && !focused {
+        let lines: Vec<str> = tip_body.lines()
+        kit_vanilla.mc_tooltip_themed_sdk(th, "fl.cfg.tooltip", tip_title, lines.view_of())
+    }
+
+    marrow.Ui.pop_layer()
+    action
+}

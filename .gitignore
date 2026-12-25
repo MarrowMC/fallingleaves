@@ -1,0 +1,11 @@
+.blood/
+.empryo/
+.marrow/
+.toolchain/
+dist/
+*.clot
+*.bmod
+*.bmod.*
+*.marrow
+marrow.lock
+generated_dispatch.blood

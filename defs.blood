@@ -1,0 +1,484 @@
+namespace fallingleaves
+
+// Particle definitions, `ParticleImplementation`, `Season`, `ParticleStatus`,
+// upstream `ConfigDefaults` (verified against Minecraft 26.4.1 `Blocks.class`
+// and `VillagerType.class`), and declarative `MCNT` `TBL_PARTICLE` registration.
+
+/// Total number of `fallingleaves:*` particle types registered by upstream `Leaves`.
+pub const PARTICLE_TYPE_COUNT: u32 = 4u32
+
+/// Upstream `ConfigDefaults.DEFAULT_SPAWN_CHANCE` (`1%`, matching vanilla 1.21.5+/26.4).
+pub const DEFAULT_SPAWN_CHANCE: f32 = 0.01f32
+
+/// Vanilla `Level.isRaining()` threshold on `getRainLevel(1.0f)` (`> 0.2`).
+pub const RAIN_LEVEL_THRESHOLD: f32 = 0.2f32
+/// Vanilla `Level.isThundering()` threshold on `getThunderLevel(1.0f)` (`> 0.9`).
+pub const THUNDER_LEVEL_THRESHOLD: f32 = 0.9f32
+
+/// Vanilla `ClientLevel.animateTick` sample iterations per radius (`16` and `32`).
+pub const ANIMATE_TICK_SAMPLES: u32 = 667u32
+
+/// Vanilla `LeavesBlock.DECAY_DISTANCE` (`7`).
+pub const LEAF_DECAY_DISTANCE: i32 = 7i32
+
+/// Vanilla `Blocks.AZALEA_LEAVES` and `FLOWERING_AZALEA_LEAVES` fixed `ColorParticleOption`
+/// ARGB tint (`-9399763` = `0xFF70922D`, verified via `javap` on MC `26.4.1`).
+pub const AZALEA_LEAF_TINT_ARGB: u32 = 0xFF70_922Du32
+
+/// Vanilla `BlockTags.LEAVES` identifier (without `#`).
+pub const TAG_LEAVES: str = "minecraft:leaves"
+/// Vanilla `BlockTags.BLOCKS_FLUID_FLOW` identifier (without `#`, MC `26.4.1`).
+pub const TAG_BLOCKS_FLUID_FLOW: str = "minecraft:blocks_fluid_flow"
+
+/// Vanilla `minecraft:block` registry identifier.
+pub const REG_BLOCK: str = "minecraft:block"
+/// Vanilla `minecraft:worldgen/biome` registry identifier.
+pub const REG_BIOME: str = "minecraft:worldgen/biome"
+
+/// Upstream `LeafUtil` particle descriptor IDs.
+pub const TINTED_LEAVES_PARTICLE_ID: str = "minecraft:tinted_leaves"
+/// Vanilla cherry leaves particle ID.
+pub const CHERRY_LEAVES_PARTICLE_ID: str = "minecraft:cherry_leaves"
+/// Vanilla pale oak leaves particle ID.
+pub const PALE_OAK_LEAVES_PARTICLE_ID: str = "minecraft:pale_oak_leaves"
+/// Vanilla red poplar leaves particle ID (MC `26.4.1`).
+pub const RED_POPLAR_LEAVES_PARTICLE_ID: str = "minecraft:red_poplar_leaves"
+/// Vanilla orange poplar leaves particle ID (MC `26.4.1`).
+pub const ORANGE_POPLAR_LEAVES_PARTICLE_ID: str = "minecraft:orange_poplar_leaves"
+/// Vanilla yellow poplar leaves particle ID (MC `26.4.1`).
+pub const YELLOW_POPLAR_LEAVES_PARTICLE_ID: str = "minecraft:yellow_poplar_leaves"
+/// Vanilla lava pop particle ID (spawned when a leaf lands in lava).
+pub const LAVA_PARTICLE_ID: str = "minecraft:lava"
+
+/// The 4 custom particle types in upstream `randommcsomethin.fallingleaves.init.Leaves`.
+@derive(Copy, Eq)
+pub enum LeafParticleKind {
+    /// `fallingleaves:falling_leaf` (regular tinted/textured leaf, 5 default 5x5 sprites).
+    FallingLeaf
+    /// `fallingleaves:falling_leaf_conifer` (conifer needle, 3 default 5x5 sprites).
+    FallingConiferLeaf
+    /// `fallingleaves:falling_cherry` (uses vanilla `minecraft:cherry_leaves` sprites, untinted).
+    FallingCherry
+    /// `fallingleaves:falling_snow` (snowflake from snowy trees, 1 default 5x5 sprite, untinted).
+    FallingSnow
+}
+
+/// Per-block particle implementation matching upstream `ParticleImplementation`.
+@derive(Copy, Eq)
+pub enum ParticleImplementation {
+    /// Delegate to vanilla `FallingParticlesLeavesBlock.spawnFallingLeavesParticle`.
+    Vanilla
+    /// Custom `fallingleaves:falling_leaf` (affected by wind, size, lifespan, free space).
+    Regular
+    /// Custom `fallingleaves:falling_leaf_conifer` (conifer needles, wind-driven).
+    Conifer
+    /// Custom `fallingleaves:falling_cherry` (vanilla cherry sprites, light gravity, wind-driven).
+    Cherry
+}
+
+/// Abstract season enum matching upstream `randommcsomethin.fallingleaves.seasons.Season`.
+/// Note: upstream `2.0.9` temporarily disabled Fabric/Serene Seasons hooks (since `2.0.4`),
+/// so live `current_season` is `.None` while `fallSpawnRateFactor` and `winterSpawnRateFactor`
+/// remain supported and unit-tested.
+@derive(Copy, Eq)
+pub enum Season {
+    /// Spring (multiplier `1.0`).
+    Spring
+    /// Summer (multiplier `1.0`; suppresses biome-based `VillagerType.SNOW` snowflakes).
+    Summer
+    /// Fall (multiplies spawn chance by `fallSpawnRateFactor`).
+    Fall
+    /// Winter (multiplies spawn chance by `winterSpawnRateFactor`).
+    Winter
+}
+
+/// Mirror of `net.minecraft.server.level.ParticleStatus` (`Options.particles()`).
+@derive(Copy, Eq)
+pub enum ParticleStatus {
+    /// Emit all particles (`0`).
+    All
+    /// Drop roughly 1 in 3 non-forced particles (`1`).
+    Decreased
+    /// Suppress non-forced particles (`2`).
+    Minimal
+}
+
+/// Converts a raw `ParticleStatus` ordinal (`0..=2`) to `ParticleStatus` (defaults to `.All`).
+@budget(max_heap_allocs: 0)
+pub fn particle_status_from_i32(v: i32) -> ParticleStatus {
+    if v == 1i32 {
+        .Decreased
+    } else if v == 2i32 {
+        .Minimal
+    } else {
+        .All
+    }
+}
+
+/// Returns the registry path (without `fallingleaves:`) for `kind`.
+@budget(max_heap_allocs: 0)
+pub fn leaf_particle_path(kind: LeafParticleKind) -> str {
+    match kind {
+        .FallingLeaf => "falling_leaf",
+        .FallingConiferLeaf => "falling_leaf_conifer",
+        .FallingCherry => "falling_cherry",
+        .FallingSnow => "falling_snow",
+    }
+}
+
+/// Returns the upstream enum name (`VANILLA`, `REGULAR`, `CONIFER`, `CHERRY`).
+@budget(max_heap_allocs: 0)
+pub fn impl_name(im: ParticleImplementation) -> str {
+    match im {
+        .Vanilla => "VANILLA",
+        .Regular => "REGULAR",
+        .Conifer => "CONIFER",
+        .Cherry => "CHERRY",
+    }
+}
+
+/// Returns the `0..=3` ordinal for `im` (matches cycle button order).
+@budget(max_heap_allocs: 0)
+pub fn impl_to_u32(im: ParticleImplementation) -> u32 {
+    match im {
+        .Vanilla => 0u32,
+        .Regular => 1u32,
+        .Conifer => 2u32,
+        .Cherry => 3u32,
+    }
+}
+
+/// Converts a `0..=3` ordinal back to `ParticleImplementation` (defaults to `.Regular`).
+@budget(max_heap_allocs: 0)
+pub fn impl_from_u32(v: u32) -> ParticleImplementation {
+    match v {
+        0u32 => .Vanilla,
+        1u32 => .Regular,
+        2u32 => .Conifer,
+        3u32 => .Cherry,
+        _ => .Regular,
+    }
+}
+
+/// Parses `VANILLA` / `REGULAR` / `CONIFER` / `CHERRY` (case-insensitive ASCII).
+@budget(max_heap_allocs: 0)
+pub fn impl_from_str(s: str) -> Option<ParticleImplementation> {
+    if s == "VANILLA" || s == "vanilla" || s == "Vanilla" {
+        .Some(.Vanilla)
+    } else if s == "REGULAR" || s == "regular" || s == "Regular" {
+        .Some(.Regular)
+    } else if s == "CONIFER" || s == "conifer" || s == "Conifer" {
+        .Some(.Conifer)
+    } else if s == "CHERRY" || s == "cherry" || s == "Cherry" {
+        .Some(.Cherry)
+    } else {
+        .None
+    }
+}
+
+/// Maps a `ParticleImplementation` to the custom `LeafParticleKind` used by
+/// `LeafUtil.spawnLeafParticles` (including `.Vanilla` fallback for non-`FallingParticlesLeavesBlock`).
+@budget(max_heap_allocs: 0)
+pub fn impl_to_particle_kind(im: ParticleImplementation) -> LeafParticleKind {
+    match im {
+        .Cherry => .FallingCherry,
+        .Conifer => .FallingConiferLeaf,
+        .Regular => .FallingLeaf,
+        .Vanilla => .FallingLeaf,
+    }
+}
+
+/// Exact upstream `ConfigDefaults.isConifer(Identifier)` (all 19 block IDs).
+@budget(max_heap_allocs: 0)
+pub fn is_conifer_default(block_id: str) -> bool {
+    block_id == "bewitchment:cypress_leaves"
+        || block_id == "bewitchment:dragons_blood_leaves"
+        || block_id == "bewitchment:juniper_leaves"
+        || block_id == "biomemakeover:swamp_cypress_leaves"
+        || block_id == "byg:araucaria_leaves"
+        || block_id == "byg:blue_spruce_leaves"
+        || block_id == "byg:cypress_leaves"
+        || block_id == "byg:fir_leaves"
+        || block_id == "byg:orange_spruce_leaves"
+        || block_id == "byg:pine_leaves"
+        || block_id == "byg:red_spruce_leaves"
+        || block_id == "byg:redwood_leaves"
+        || block_id == "byg:yellow_spruce_leaves"
+        || block_id == "minecraft:spruce_leaves"
+        || block_id == "terrestria:cypress_leaves"
+        || block_id == "terrestria:hemlock_leaves"
+        || block_id == "terrestria:redwood_leaves"
+        || block_id == "traverse:fir_leaves"
+        || block_id == "woods_and_mires:pine_leaves"
+}
+
+/// Returns `true` for the 14 vanilla Minecraft `26.4.1` `#minecraft:leaves` blocks.
+@budget(max_heap_allocs: 0)
+pub fn is_vanilla_leaf_id(block_id: str) -> bool {
+    block_id == "minecraft:oak_leaves"
+        || block_id == "minecraft:spruce_leaves"
+        || block_id == "minecraft:birch_leaves"
+        || block_id == "minecraft:jungle_leaves"
+        || block_id == "minecraft:acacia_leaves"
+        || block_id == "minecraft:cherry_leaves"
+        || block_id == "minecraft:dark_oak_leaves"
+        || block_id == "minecraft:pale_oak_leaves"
+        || block_id == "minecraft:mangrove_leaves"
+        || block_id == "minecraft:red_poplar_leaves"
+        || block_id == "minecraft:orange_poplar_leaves"
+        || block_id == "minecraft:yellow_poplar_leaves"
+        || block_id == "minecraft:azalea_leaves"
+        || block_id == "minecraft:flowering_azalea_leaves"
+}
+
+/// Returns `true` when `block_id` is a vanilla `26.4.1` `FallingParticlesLeavesBlock`
+/// (all 14 vanilla leaves except `minecraft:spruce_leaves`, which is a plain `LeavesBlock`).
+@budget(max_heap_allocs: 0)
+pub fn is_vanilla_falling_particles_leaf(block_id: str) -> bool {
+    is_vanilla_leaf_id(block_id) && block_id != "minecraft:spruce_leaves"
+}
+
+/// Returns `true` when `block_id` defaults to `ParticleImplementation.Vanilla` in
+/// upstream `ConfigDefaults.useVanillaParticles` on Minecraft `26.4.1`
+/// (all 7 `UntintedParticleLeavesBlock` entries; `TintedParticleLeavesBlock` and
+/// `MangroveLeavesBlock` return `false`, and `spruce_leaves` is caught by `is_conifer_default`).
+@budget(max_heap_allocs: 0)
+pub fn use_vanilla_particles_default(block_id: str) -> bool {
+    block_id == "minecraft:cherry_leaves"
+        || block_id == "minecraft:pale_oak_leaves"
+        || block_id == "minecraft:red_poplar_leaves"
+        || block_id == "minecraft:orange_poplar_leaves"
+        || block_id == "minecraft:yellow_poplar_leaves"
+        || block_id == "minecraft:azalea_leaves"
+        || block_id == "minecraft:flowering_azalea_leaves"
+}
+
+/// Exact upstream `ConfigDefaults.getImplementation(Identifier)` on Minecraft `26.4.1`.
+@budget(max_heap_allocs: 0)
+pub fn default_implementation(block_id: str) -> ParticleImplementation {
+    if is_conifer_default(block_id) {
+        .Conifer
+    } else if use_vanilla_particles_default(block_id) {
+        .Vanilla
+    } else {
+        .Regular
+    }
+}
+
+/// Exact upstream `ConfigDefaults.spawnRateFactor(Identifier)` on Minecraft `26.4.1`.
+/// Shrubs and large-leaved trees return `0.0`; `cherry_leaves` is `0.1 / 0.01 = 10.0`;
+/// `pale_oak_leaves` is `0.02 / 0.01 = 2.0`; all other leaves and spawners return `1.0`.
+@budget(max_heap_allocs: 0)
+pub fn default_spawn_rate_factor(block_id: str) -> f32 {
+    if block_id == "byg:palm_leaves"
+        || block_id == "minecraft:jungle_leaves"
+        || block_id == "promenade:palm_leaves"
+        || block_id == "terrestria:japanese_maple_shrub_leaves"
+        || block_id == "terrestria:jungle_palm_leaves"
+        || block_id == "terrestria:yucca_palm_leaves"
+    {
+        0.0f32
+    } else if block_id == "minecraft:cherry_leaves" {
+        10.0f32
+    } else if block_id == "minecraft:pale_oak_leaves" {
+        2.0f32
+    } else {
+        1.0f32
+    }
+}
+
+/// Exact upstream `ConfigDefaults.spawnBreakingLeaves(Identifier)` (always `true`).
+@budget(max_heap_allocs: 0)
+pub fn default_spawn_breaking_leaves(_block_id: str) -> bool {
+    true
+}
+
+/// Returns `true` when `biome_id` maps to `VillagerType.SNOW` in Minecraft `26.4.1`
+/// (all 12 biomes verified via `javap` on `VillagerType.class`, including `minecraft:ice_caves`).
+@budget(max_heap_allocs: 0)
+pub fn is_snowy_villager_biome(biome_id: str) -> bool {
+    biome_id == "minecraft:deep_frozen_ocean"
+        || biome_id == "minecraft:frozen_ocean"
+        || biome_id == "minecraft:frozen_river"
+        || biome_id == "minecraft:ice_spikes"
+        || biome_id == "minecraft:snowy_beach"
+        || biome_id == "minecraft:snowy_taiga"
+        || biome_id == "minecraft:snowy_plains"
+        || biome_id == "minecraft:grove"
+        || biome_id == "minecraft:snowy_slopes"
+        || biome_id == "minecraft:frozen_peaks"
+        || biome_id == "minecraft:jagged_peaks"
+        || biome_id == "minecraft:ice_caves"
+}
+
+/// Returns the 14 vanilla Minecraft `26.4.1` leaf block IDs (used to preload
+/// `leafSettings` before block tags arrive, matching upstream's `ReloadListener`).
+pub fn vanilla_leaf_ids() -> Vec<str> {
+    [
+        "minecraft:oak_leaves",
+        "minecraft:spruce_leaves",
+        "minecraft:birch_leaves",
+        "minecraft:jungle_leaves",
+        "minecraft:acacia_leaves",
+        "minecraft:cherry_leaves",
+        "minecraft:dark_oak_leaves",
+        "minecraft:pale_oak_leaves",
+        "minecraft:mangrove_leaves",
+        "minecraft:red_poplar_leaves",
+        "minecraft:orange_poplar_leaves",
+        "minecraft:yellow_poplar_leaves",
+        "minecraft:azalea_leaves",
+        "minecraft:flowering_azalea_leaves",
+    ]
+}
+
+/// Describes the vanilla `ParticleOptions` emitted by a `FallingParticlesLeavesBlock`
+/// (used when `ParticleImplementation.Vanilla` or `alwaysUseVanillaParticles` is active;
+/// live dispatch awaits `GAP-VIS-02` `Gpu.spawn_client_particle`).
+@derive(Copy, Eq)
+pub struct VanillaLeafParticleSpec {
+    /// `xxh64("minecraft:<particle>", 0)`.
+    pub particle_hash: u64
+    /// `true` when the particle is `ColorParticleOption` (`minecraft:tinted_leaves`).
+    pub is_tinted: bool
+    /// `true` when `fixed_argb` overrides biome/block tint (azalea and flowering azalea).
+    pub has_fixed_tint: bool
+    /// Fixed ARGB color when `has_fixed_tint` is `true`.
+    pub fixed_argb: u32
+}
+
+/// Precomputed `xxh64("ns:path", 0)` hashes for hot-path lookups.
+@derive(Copy, Eq)
+pub struct KnownHashes {
+    /// `fallingleaves` mod ID hash (for `SCREEN_EVENT_OPEN_CONFIG`).
+    pub mod_id: u64
+    /// `minecraft:leaves` block tag.
+    pub tag_leaves: u64
+    /// `minecraft:blocks_fluid_flow` block tag.
+    pub tag_blocks_fluid_flow: u64
+    /// `minecraft:block` registry.
+    pub reg_block: u64
+    /// `minecraft:worldgen/biome` registry.
+    pub reg_biome: u64
+    /// `minecraft:oak_leaves` (used to probe when `MTAG` is ready).
+    pub blk_oak_leaves: u64
+    /// `minecraft:snow`.
+    pub blk_snow: u64
+    /// `minecraft:snow_block`.
+    pub blk_snow_block: u64
+    /// `minecraft:powder_snow`.
+    pub blk_powder_snow: u64
+    /// `minecraft:cherry_leaves` block.
+    pub blk_cherry_leaves: u64
+    /// `minecraft:pale_oak_leaves` block.
+    pub blk_pale_oak_leaves: u64
+    /// `minecraft:red_poplar_leaves` block.
+    pub blk_red_poplar_leaves: u64
+    /// `minecraft:orange_poplar_leaves` block.
+    pub blk_orange_poplar_leaves: u64
+    /// `minecraft:yellow_poplar_leaves` block.
+    pub blk_yellow_poplar_leaves: u64
+    /// `minecraft:azalea_leaves` block.
+    pub blk_azalea_leaves: u64
+    /// `minecraft:flowering_azalea_leaves` block.
+    pub blk_flowering_azalea_leaves: u64
+    /// `minecraft:tinted_leaves` particle.
+    pub part_tinted_leaves: u64
+    /// `minecraft:cherry_leaves` particle.
+    pub part_cherry_leaves: u64
+    /// `minecraft:pale_oak_leaves` particle.
+    pub part_pale_oak_leaves: u64
+    /// `minecraft:red_poplar_leaves` particle.
+    pub part_red_poplar_leaves: u64
+    /// `minecraft:orange_poplar_leaves` particle.
+    pub part_orange_poplar_leaves: u64
+    /// `minecraft:yellow_poplar_leaves` particle.
+    pub part_yellow_poplar_leaves: u64
+    /// `minecraft:lava` particle.
+    pub part_lava: u64
+    /// `minecraft:overworld` dimension.
+    pub dim_overworld: u64
+    /// `minecraft:the_nether` dimension.
+    pub dim_the_nether: u64
+    /// `minecraft:the_end` dimension.
+    pub dim_the_end: u64
+}
+
+/// Computes all `KnownHashes` once at initialization.
+pub fn KnownHashes.new() -> KnownHashes {
+    KnownHashes {
+        mod_id: prim.id_hash_full(MOD_ID)
+        tag_leaves: prim.id_hash_full(TAG_LEAVES)
+        tag_blocks_fluid_flow: prim.id_hash_full(TAG_BLOCKS_FLUID_FLOW)
+        reg_block: prim.id_hash_full(REG_BLOCK)
+        reg_biome: prim.id_hash_full(REG_BIOME)
+        blk_oak_leaves: prim.id_hash_full("minecraft:oak_leaves")
+        blk_snow: prim.id_hash_full("minecraft:snow")
+        blk_snow_block: prim.id_hash_full("minecraft:snow_block")
+        blk_powder_snow: prim.id_hash_full("minecraft:powder_snow")
+        blk_cherry_leaves: prim.id_hash_full("minecraft:cherry_leaves")
+        blk_pale_oak_leaves: prim.id_hash_full("minecraft:pale_oak_leaves")
+        blk_red_poplar_leaves: prim.id_hash_full("minecraft:red_poplar_leaves")
+        blk_orange_poplar_leaves: prim.id_hash_full("minecraft:orange_poplar_leaves")
+        blk_yellow_poplar_leaves: prim.id_hash_full("minecraft:yellow_poplar_leaves")
+        blk_azalea_leaves: prim.id_hash_full("minecraft:azalea_leaves")
+        blk_flowering_azalea_leaves: prim.id_hash_full("minecraft:flowering_azalea_leaves")
+        part_tinted_leaves: prim.id_hash_full(TINTED_LEAVES_PARTICLE_ID)
+        part_cherry_leaves: prim.id_hash_full(CHERRY_LEAVES_PARTICLE_ID)
+        part_pale_oak_leaves: prim.id_hash_full(PALE_OAK_LEAVES_PARTICLE_ID)
+        part_red_poplar_leaves: prim.id_hash_full(RED_POPLAR_LEAVES_PARTICLE_ID)
+        part_orange_poplar_leaves: prim.id_hash_full(ORANGE_POPLAR_LEAVES_PARTICLE_ID)
+        part_yellow_poplar_leaves: prim.id_hash_full(YELLOW_POPLAR_LEAVES_PARTICLE_ID)
+        part_lava: prim.id_hash_full(LAVA_PARTICLE_ID)
+        dim_overworld: prim.id_hash_full("minecraft:overworld")
+        dim_the_nether: prim.id_hash_full("minecraft:the_nether")
+        dim_the_end: prim.id_hash_full("minecraft:the_end")
+    }
+}
+
+/// Resolves the vanilla `ParticleOptions` spec for a `FallingParticlesLeavesBlock` hash.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_leaf_particle_spec(kh: KnownHashes, block_hash: u64) -> VanillaLeafParticleSpec {
+    if block_hash == kh.blk_cherry_leaves {
+        VanillaLeafParticleSpec { particle_hash: kh.part_cherry_leaves, is_tinted: false, has_fixed_tint: false, fixed_argb: 0u32 }
+    } else if block_hash == kh.blk_pale_oak_leaves {
+        VanillaLeafParticleSpec { particle_hash: kh.part_pale_oak_leaves, is_tinted: false, has_fixed_tint: false, fixed_argb: 0u32 }
+    } else if block_hash == kh.blk_red_poplar_leaves {
+        VanillaLeafParticleSpec { particle_hash: kh.part_red_poplar_leaves, is_tinted: false, has_fixed_tint: false, fixed_argb: 0u32 }
+    } else if block_hash == kh.blk_orange_poplar_leaves {
+        VanillaLeafParticleSpec { particle_hash: kh.part_orange_poplar_leaves, is_tinted: false, has_fixed_tint: false, fixed_argb: 0u32 }
+    } else if block_hash == kh.blk_yellow_poplar_leaves {
+        VanillaLeafParticleSpec { particle_hash: kh.part_yellow_poplar_leaves, is_tinted: false, has_fixed_tint: false, fixed_argb: 0u32 }
+    } else if block_hash == kh.blk_azalea_leaves || block_hash == kh.blk_flowering_azalea_leaves {
+        VanillaLeafParticleSpec { particle_hash: kh.part_tinted_leaves, is_tinted: true, has_fixed_tint: true, fixed_argb: AZALEA_LEAF_TINT_ARGB }
+    } else {
+        VanillaLeafParticleSpec { particle_hash: kh.part_tinted_leaves, is_tinted: true, has_fixed_tint: false, fixed_argb: 0u32 }
+    }
+}
+
+priv fn make_part_def(color_rgba: u32, size: f32, gravity: f32, lifetime_ticks: u16, flags: u32) -> content.ParticleDef {
+    content.ParticleDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        color_rgba: color_rgba
+        size: size
+        gravity: gravity
+        lifetime_ticks: lifetime_ticks
+        tex_id: 0u32
+        flags: flags
+    }
+}
+
+/// Registers all 4 `fallingleaves:*` particle types into `MCNT` `TBL_PARTICLE`.
+///
+/// Harvested automatically by `marrow fuse --compile`. Note: `TBL_PARTICLE` currently
+/// registers `SimpleParticleType` with age-cycled sprites; `BlockParticleOption`,
+/// `PART_FLAG_RANDOM_SPRITE`, and `PART_FLAG_TRANSLUCENT` are tracked in `GAP-VIS-02` / `GAP-FL-04`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    let flags: u32 = content.PART_FLAG_OVERRIDE_LIMITER | content.PART_FLAG_PHYSICS
+    pack.add_particle(RESOURCE_NS, "falling_leaf", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.10f32, 200u16, flags))
+    pack.add_particle(RESOURCE_NS, "falling_leaf_conifer", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.10f32, 200u16, flags))
+    pack.add_particle(RESOURCE_NS, "falling_cherry", make_part_def(0xFFFF_FFFFu32, 0.05f32, 0.02f32, 200u16, flags))
+    pack.add_particle(RESOURCE_NS, "falling_snow", make_part_def(0xFFFF_FFFFu32, 0.10f32, 0.01875f32, 200u16, flags))
+}

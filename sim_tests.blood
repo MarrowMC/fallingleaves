@@ -1,0 +1,424 @@
+namespace fallingleaves
+
+// `marrow.SimHost` end-to-end integration tests: lifecycle, `.bcfg` round-trip,
+// corrupt config recovery, `/fallingleaves` commands, `SCREEN_EVENT_OPEN_CONFIG`
+// (Mod Menu over TitleScreen & in-world), 3-tab config screen at 720p & 3440x1440,
+// `#minecraft:leaves` auto-discovery, dynamic `DATA_DOMAIN_CLIENT` atlas loading
+// (including vanilla `cherry_leaves`, `tinted_leaves`, and custom per-block sprite sets),
+// `BlockAppearance` + `BiomeTint` spawning, `dropFromPlayerPlacedBlocks`,
+// `minimumFreeSpaceBelow`, `leafSpawners`, `windlessDimensions`, block-hit & decay
+// handlers, `Gpu.vfx_draw` submission, and `on_shutdown` GPU texture cleanup.
+
+priv fn make_sim_vitals() -> marrow.PlayerVitals {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.food = 20u32
+    v.flags = marrow.PLAYER_FLAG_ON_GROUND
+    v
+}
+
+priv fn make_solid_png(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let px: [u8; 16] = [r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a]
+    image.encode_png_rgba8(2u32, 2u32, px, false)
+}
+
+test "sim_lifecycle_config_roundtrip_commands_and_open_config" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+
+    // 1. Open config over TitleScreen (no player_vitals yet!) via `SCREEN_EVENT_OPEN_CONFIG`.
+    provide { marrow.SimHost(sim) } {
+        on_init()
+    }
+    // Wrong target mod ID is ignored.
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+        screen_kind: marrow.SCREEN_KIND_TITLE
+        flags: marrow.SCREEN_EV_HAS_PARENT
+        width: 640u16, height: 360u16, class_hash: 1u64, parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full("other_mod"),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        assert !marrow.Ui.gui_screen_open()
+    }
+    // Matching target mod ID opens our config screen and stays open on TitleScreen tick.
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+        screen_kind: marrow.SCREEN_KIND_TITLE
+        flags: marrow.SCREEN_EV_HAS_PARENT
+        width: 640u16, height: 360u16, class_hash: 1u64, parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full(MOD_ID),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        assert marrow.Ui.gui_screen_open()
+        on_client_tick()
+        on_hud_2d()
+        assert marrow.Ui.gui_screen_open()
+        let _c: bool = marrow.Ui.close_local_screen()
+        on_client_tick()
+    }
+
+    // 2. Join world, test `.bcfg` round-trip, corrupt inputs, and `/fallingleaves` commands.
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals()))
+
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set(CFG_LEAF_SIZE, "999")
+        marrow.Save.cfg_set(CFG_LEAF_LIFESPAN, "not_int")
+        marrow.Save.cfg_set(CFG_FALL_FACTOR, "NaN")
+        marrow.Save.cfg_set(CFG_WINDLESS_DIMS, "[]")
+        marrow.Save.cfg_set(CFG_LEAF_SETTINGS, "bad;minecraft:oak_leaves|CHERRY|3.5|0|0")
+        marrow.Save.cfg_set(CFG_LEAF_SPAWNERS, "minecraft:bamboo[leaves=large,stage=1];bad[")
+        on_config_reload()
+        let c: Config = load_config()
+        assert c.leaf_size == MAX_LEAF_SIZE
+        assert c.leaf_lifespan == DEFAULT_LEAF_LIFESPAN
+        assert abs_f32(c.fall_spawn_rate_factor - DEFAULT_FALL_FACTOR) < 1.0e-5f32
+        assert c.windless_dimensions.len() == 0u64
+        assert c.leaf_spawners.len() == 1u64
+        let oi: u64 = c.find_leaf_index(prim.id_hash_full("minecraft:oak_leaves"))
+        assert c.leaf_settings[oi].particle_implementation == ParticleImplementation.Cherry
+        assert !c.leaf_settings[oi].spawn_breaking_leaves
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/fallingleaves reset"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        assert config_is_default(load_config())
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/fallingleaves set coniferLeafSpawnRate 30"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        assert load_config().conifer_leaf_spawn_rate == 30i32
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/fallingleaves toggle playerPlaced"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        assert !load_config().drop_from_player_placed_blocks
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/fallingleaves leaf minecraft:cherry_leaves cherry"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        let c: Config = load_config()
+        let ci: u64 = c.find_leaf_index(prim.id_hash_full("minecraft:cherry_leaves"))
+        assert c.leaf_settings[ci].particle_implementation == ParticleImplementation.Cherry
+    }
+
+    // 3. Render all 3 tabs (including expanded leaf + search) at 720p and 3440x1440 logical sizes.
+    provide { marrow.SimHost(sim) } {
+        let sc: ConfigScreenState = ConfigScreenState.new()
+        sc.begin_open(load_config(), false)
+        sc.active_tab = TAB_GENERAL
+        assert render_config_screen(mut sc, false) == ConfigScreenAction.None
+        sc.active_tab = TAB_LEAVES
+        sc.expanded_leaf_hash = prim.id_hash_full("minecraft:oak_leaves")
+        assert render_config_screen(mut sc, false) == ConfigScreenAction.None
+        sc.search_text = "poplar"
+        assert render_config_screen(mut sc, true) == ConfigScreenAction.None
+        sc.active_tab = TAB_EXPERIMENTAL
+        assert render_config_screen(mut sc, false) == ConfigScreenAction.None
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1147i32
+        s.viewport_h = 480i32
+        s.current_command_text = "/fallingleaves"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        on_client_tick()
+        on_hud_2d()
+    }
+    // Disconnect clears in-world config screen (no ghost screen).
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .None)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].config_screen.open
+            assert !sl[0u64].in_world
+            release_state(move lease)
+        }
+        on_shutdown()
+    }
+}
+
+priv fn verify_sim_live_state(
+    mut st: LiveState,
+    oak_nat: u32, oak_pers: u32, oak_dec: u32,
+    bamboo_lg: u32, bamboo_sm: u32, cherry_id: u32,
+) needs { marrow.WorldRead, marrow.Data } {
+    // Dynamic atlas loaded cherry, tinted, and custom oak sprite set!
+    assert st.atlas.loaded_from_resources
+    assert st.atlas.cherry.count == 1u16
+    assert st.atlas.vanilla_tinted.count == 1u16
+    assert st.atlas.find_custom(prim.id_hash_full("minecraft:oak_leaves")).is_some()
+    // Modded `#minecraft:leaves` block auto-discovered!
+    assert st.config.find_leaf_index(prim.id_hash_full("golden_llamas:maple_leaves")) < st.config.leaf_settings.len()
+    // Biome 0 is snowy_plains!
+    assert st.biome_cache.is_snowy(0u32)
+    assert !st.biome_cache.is_snowy(1u32)
+
+    // Test `leafSpawners` property matching (`leaves=large` vs `leaves=small`).
+    let cfg2: Config = clone_config(st.config)
+    cfg2.leaf_spawners.push("minecraft:bamboo[leaves=large]")
+    st.apply_config(move cfg2, false)
+    let kh: KnownHashes = st.known
+    let elg: BlockCacheEntry = classify_block_state(mut st.block_cache, kh, st.config, st.spawners.view_of(), true, bamboo_lg)
+    let esm: BlockCacheEntry = classify_block_state(mut st.block_cache, kh, st.config, st.spawners.view_of(), true, bamboo_sm)
+    assert (elg.flags & BC_MATCHES_SPAWNER) != 0u16
+    assert (esm.flags & BC_MATCHES_SPAWNER) == 0u16
+
+    // Test `persistent` & `decaying` classification.
+    let ep: BlockCacheEntry = classify_block_state(mut st.block_cache, kh, st.config, st.spawners.view_of(), true, oak_pers)
+    let ed: BlockCacheEntry = classify_block_state(mut st.block_cache, kh, st.config, st.spawners.view_of(), true, oak_dec)
+    assert (ep.flags & BC_PERSISTENT) != 0u16 && (ep.flags & BC_DECAYING) == 0u16
+    assert (ed.flags & BC_PERSISTENT) == 0u16 && (ed.flags & BC_DECAYING) != 0u16
+
+    // `has_room_for_leaf_live`: open at (0,68,0), blocked by stone at (4,68,0).
+    assert has_room_for_leaf_live(mut st.block_cache, kh, st.config, st.spawners.view_of(), true, 0i32, 0i32, 68i32, 0i32, 0.5f64, 68.0f64, 0.5f64)
+    assert !has_room_for_leaf_live(mut st.block_cache, kh, st.config, st.spawners.view_of(), true, 0i32, 4i32, 68i32, 0i32, 4.5f64, 68.0f64, 0.5f64)
+
+    // Block-hit and decay handlers spawn tinted leaves (using `old_state_id`!) + snow in snowy_plains.
+    let rng: JavaRandom = JavaRandom.from_seed(12345u64)
+    let (dl, ds): (u32, u32) = handle_leaf_decay_live(
+        mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
+        kh, st.config, st.spawners.view_of(), true, .None, false, 0i32, 0i32, 68i32, 0i32, oak_dec, mut rng,
+    )
+    assert dl > 0u32 && ds > 0u32
+    let (hl, _hs): (u32, u32) = handle_leaf_block_hit_live(
+        mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
+        kh, st.config, st.spawners.view_of(), true, .None, false, 0i32, 0i32, 68i32, 0i32, oak_nat, mut rng,
+    )
+    assert hl <= 3u32
+
+    // `VANILLA` cherry queues a pending `minecraft:cherry_leaves` request at `y = by - 0.05`.
+    let ec: BlockCacheEntry = classify_block_state(mut st.block_cache, kh, st.config, st.spawners.view_of(), true, cherry_id)
+    let csv: LeafSettingsValue = st.config.leaf_settings[ec.settings_idx.to_u64()].value()
+    let _cn: u32 = spawn_leaf_particles_live(
+        mut st.pool, st.atlas, mut st.block_cache, mut st.app_cache, mut st.biome_cache,
+        kh, st.config, st.spawners.view_of(), true, 0i32, 0i32, 68i32, 0i32, ec, csv, 1i32, false, mut rng,
+    )
+    assert st.pool.total_vanilla_requested == 1u64
+    assert st.pool.pending_vanilla[0u64].particle_hash == kh.part_cherry_leaves
+    assert abs_f64(st.pool.pending_vanilla[0u64].y - 67.95f64) < 1.0e-9f64
+
+    // Spawn a leaf right inside lava and tick -> burned!
+    let lp: LeafParticle = make_leaf_particle(.FallingLeaf, 0u16, 2.5f64, 63.2f64, 0.5f64, 1.0f32, 1.0f32, 1.0f32, 0.1f32, 200i32, 15u8, 15u8, mut rng)
+    assert st.pool.spawn(lp)
+
+}
+
+test "sim_dynamic_atlas_appearance_spawning_hit_decay_and_cleanup" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, 0i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals()))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pos = marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    })
+
+    // Register block states & modded leaf via `#minecraft:leaves`.
+    let full_box: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let no_box: [f32; 0] = []
+    let oak_nat: u32 = 10u32
+    let oak_pers: u32 = 11u32
+    let oak_dec: u32 = 12u32
+    let stone_id: u32 = 13u32
+    let bamboo_lg: u32 = 14u32
+    let bamboo_sm: u32 = 15u32
+    let water_src: u32 = 16u32
+    let lava_src: u32 = 17u32
+    let cherry_id: u32 = 18u32
+    marrow.sim_register_block_state(sim, oak_nat, "minecraft:oak_leaves[distance=1,persistent=false,waterlogged=false]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.2f32, full_box)
+    marrow.sim_register_block_state(sim, oak_pers, "minecraft:oak_leaves[distance=7,persistent=true,waterlogged=false]", false, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.2f32, full_box)
+    marrow.sim_register_block_state(sim, oak_dec, "minecraft:oak_leaves[distance=7,persistent=false,waterlogged=false]", false, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.2f32, full_box)
+    marrow.sim_register_block_state(sim, stone_id, "minecraft:stone", true, marrow.BLOCK_KNOWN | marrow.BLOCK_OCCLUDES | marrow.BLOCK_FULL_CUBE, 1.5f32, full_box)
+    marrow.sim_register_block_state(sim, bamboo_lg, "minecraft:bamboo[age=1,leaves=large,stage=0]", false, marrow.BLOCK_KNOWN, 1.0f32, no_box)
+    marrow.sim_register_block_state(sim, bamboo_sm, "minecraft:bamboo[age=1,leaves=small,stage=0]", false, marrow.BLOCK_KNOWN, 1.0f32, no_box)
+    marrow.sim_register_block_state(sim, water_src, "minecraft:water[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_FLUID_ANY, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, lava_src, "minecraft:lava[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_LAVA | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_FLUID_ANY, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, cherry_id, "minecraft:cherry_leaves[distance=1,persistent=false,waterlogged=false]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FULL_CUBE, 0.2f32, full_box)
+
+    let reg_blocks: [str; 3] = ["minecraft:oak_leaves", "minecraft:stone", "golden_llamas:maple_leaves"]
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full(REG_BLOCK), reg_blocks)
+    marrow.sim_add_tag(sim, prim.id_hash_full(TAG_LEAVES), resource.key_from_bits(prim.id_hash_full("minecraft:oak_leaves")))
+    marrow.sim_add_tag(sim, prim.id_hash_full(TAG_LEAVES), resource.key_from_bits(prim.id_hash_full("golden_llamas:maple_leaves")))
+
+    let reg_biomes: [str; 2] = ["minecraft:snowy_plains", "minecraft:plains"]
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full(REG_BIOME), reg_biomes)
+
+    let oak_app: marrow.BlockAppearance = marrow.block_appearance_empty()
+    oak_app.face_tint_rgba[0u64] = 0xC0C0_C0FFu32
+    oak_app.face_tint_kind[0u64] = marrow.TINT_FOLIAGE
+    marrow.sim_set_block_appearance(sim, oak_nat, oak_app)
+    marrow.sim_set_block_appearance(sim, oak_dec, oak_app)
+    marrow.sim_set_biome_tint(sim, 0u32, marrow.BiomeTint {
+        biome_id: 0u32, grass_rgb: 0x0080_B497u32, grass_alt_rgb: 0x0080_B497u32,
+        foliage_rgb: 0x0060_A17Bu32, dry_foliage_rgb: 0x0080_8080u32, water_rgb: 0x003F_76E4u32,
+    })
+    marrow.sim_set_appearance_epoch(sim, 1u64)
+
+    // Push dynamic client resources: vanilla cherry, vanilla tinted, and custom oak override.
+    let pink_png: Vec<u8> = make_solid_png(255u8, 180u8, 210u8, 255u8)
+    let gray_png: Vec<u8> = make_solid_png(220u8, 220u8, 220u8, 255u8)
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:particles/cherry_leaves.json", std.bytes.of_str("{\"textures\":[\"minecraft:cherry_0\"]}").view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:textures/particle/cherry_0.png", pink_png.view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:particles/tinted_leaves.json", std.bytes.of_str("{\"textures\":[\"minecraft:leaf_0\"]}").view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:textures/particle/leaf_0.png", gray_png.view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "fallingleaves:particles/block/minecraft/oak_leaves.json", std.bytes.of_str("{\"textures\":[\"fallingleaves:custom/oak\"]}").view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "fallingleaves:textures/particle/custom/oak.png", gray_png.view_of())
+
+    provide { marrow.SimHost(sim) } {
+        marrow.WorldWrite.set_block(0i32, 0i32, 68i32, 0i32, oak_nat)
+        marrow.WorldWrite.set_block(0i32, 4i32, 68i32, 0i32, oak_nat)
+        marrow.WorldWrite.set_block(0i32, 4i32, 67i32, 0i32, stone_id) // blocked below
+        marrow.WorldWrite.set_block(0i32, 0i32, 63i32, 0i32, water_src)
+        marrow.WorldWrite.set_block(0i32, 2i32, 63i32, 0i32, lava_src)
+
+        on_init()
+        on_client_tick()
+
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            verify_sim_live_state(mut sl[0u64], oak_nat, oak_pers, oak_dec, bamboo_lg, bamboo_sm, cherry_id)
+            release_state(move lease)
+        }
+
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].pool.total_lava_burned == 1u64
+            release_state(move lease)
+        }
+
+        marrow.Gpu.set_camera(true, 0.5f64, 65.62f64, -4.0f64, 0.0f32, -20.0f32)
+        on_world_render_instanced()
+    }
+
+    let rendered: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.custom_tex_ids.len() == 1u64 && s.vfx.vfx_draws.len() >= 1u64
+    })
+    assert rendered
+
+    // Bump `appearance_epoch` -> atlas reloads cleanly without leaking old GPU texture.
+    marrow.sim_set_appearance_epoch(sim, 2u64)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+    }
+    let still_one: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.custom_tex_ids.len() == 1u64
+    })
+    assert still_one
+
+    // Shutdown destroys GPU texture.
+    provide { marrow.SimHost(sim) } {
+        on_shutdown()
+    }
+    let cleaned: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| {
+        s.custom_tex_ids.len() == 0u64
+    })
+    assert cleaned
+}
+
+test "sim_windless_custom_dim_flowing_water_and_slab_free_space" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let _pe: ai.EntityId = marrow.sim_add_player(sim, marrow.LOCAL_PLAYER_ID, -1i32, marrow.Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 })
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals()))
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dim = -1i32
+    })
+    let _dn: bool = marrow.sim_set_dimension_name(sim, -1i32, "minecraft:the_nether")
+    let _dc: bool = marrow.sim_set_dimension_name(sim, 77i32, "golden_llamas:quiet_void")
+
+    let no_box: [f32; 0] = []
+    let bot_slab: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32]
+    let top_slab: [f32; 6] = [0.0f32, 0.5f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let w_src: u32 = 30u32
+    let w_l1: u32 = 31u32
+    let w_l3: u32 = 32u32
+    let s_bot: u32 = 33u32
+    let s_top: u32 = 34u32
+    marrow.sim_register_block_state(sim, w_src, "minecraft:water[level=0]", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_SOURCE | marrow.BLOCK_FLUID_ANY, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, w_l1, "minecraft:water[level=1]", false, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_ANY, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, w_l3, "minecraft:water[level=3]", false, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER | marrow.BLOCK_FLUID_ANY, 100.0f32, no_box)
+    marrow.sim_register_block_state(sim, s_bot, "minecraft:oak_slab[type=bottom,waterlogged=false]", true, marrow.BLOCK_KNOWN, 2.0f32, bot_slab)
+    marrow.sim_register_block_state(sim, s_top, "minecraft:oak_slab[type=top,waterlogged=false]", false, marrow.BLOCK_KNOWN, 2.0f32, top_slab)
+
+    provide { marrow.SimHost(sim) } {
+        // Flowing water sloping toward +X: (0)=source(8), (1)=level1(7), (2)=level3(5).
+        marrow.WorldWrite.set_block(0i32, 0i32, 60i32, 0i32, w_src)
+        marrow.WorldWrite.set_block(0i32, 1i32, 60i32, 0i32, w_l1)
+        marrow.WorldWrite.set_block(0i32, 2i32, 60i32, 0i32, w_l3)
+        // Bottom slab at (10, 69, 0) leaves 0.5 blocks (1 half-block) below (10, 70, 0).
+        marrow.WorldWrite.set_block(0i32, 10i32, 69i32, 0i32, s_bot)
+        // Top slab at (12, 69, 0) leaves 0 blocks below (12, 70, 0).
+        marrow.WorldWrite.set_block(0i32, 12i32, 69i32, 0i32, s_top)
+
+        let kh: KnownHashes = KnownHashes.new()
+        let cache: BlockStateCache = BlockStateCache.new()
+        let cfg: Config = Config.defaults()
+        let sp: Vec<LeafSpawnerSpec> = Vec.new<LeafSpawnerSpec>()
+
+        let cur: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, sp.view_of(), false, w_l1)
+        assert cur.fluid_amount == 7u8
+        assert (cur.flags & BC_FLUID_SOURCE) == 0u16
+        let h: f64 = compute_fluid_height_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 1i32, 60i32, 0i32, cur, BC_WATER)
+        assert abs_f64(h - (7.0f64 / 9.0f64)) < 1.0e-5f64
+        let (fx, fz): (f64, f64) = compute_water_flow_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 1i32, 60i32, 0i32, cur)
+        assert fx > 0.99f64 && abs_f64(fz) < 1.0e-6f64
+
+        // Half-block free-space check: min=1 allows bottom slab, rejects top slab; min=2 rejects bottom slab.
+        cfg.minimum_free_space_below = 1i32
+        assert has_room_for_leaf_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 10i32, 70i32, 0i32, 10.5f64, 70.0f64, 0.5f64)
+        assert !has_room_for_leaf_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 12i32, 70i32, 0i32, 12.5f64, 70.0f64, 0.5f64)
+        cfg.minimum_free_space_below = 2i32
+        assert !has_room_for_leaf_live(mut cache, kh, cfg, sp.view_of(), false, 0i32, 10i32, 70i32, 0i32, 10.5f64, 70.0f64, 0.5f64)
+
+        // Swept AABB lands cleanly on top of bottom slab (y = 69.5).
+        let (_dx, dy, _dz): (f64, f64, f64) = collide_particle_aabb_live(
+            mut cache, kh, cfg, sp.view_of(), false, 0i32, 10.5f64, 69.6f64, 0.5f64, 0.0f64, -0.3f64, 0.0f64,
+        )
+        assert abs_f64((69.6f64 + dy) - 69.5f64) < 1.0e-6f64
+
+        // Custom dimension name resolves cleanly to its xxh64 hash.
+        let ch: u64 = resolve_dimension_hash(kh, marrow.world_identity_empty(), 77i32)
+        assert ch == prim.id_hash_full("golden_llamas:quiet_void")
+
+        // In Nether, wind stays CALM.
+        on_init()
+        let t: u32 = 0u32
+        while t < 5u32 {
+            on_client_tick()
+            t += 1u32
+        }
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].wind.state == WindState.Calm
+            assert is_windless_dim_hash(sl[0u64].windless_hashes.view_of(), sl[0u64].active_dim_hash)
+            release_state(move lease)
+        }
+        on_shutdown()
+    }
+}

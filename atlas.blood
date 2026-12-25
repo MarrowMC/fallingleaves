@@ -1,0 +1,622 @@
+namespace fallingleaves
+
+// Dynamic 256x256 RGBA8 particle sprite atlas for `Gpu.vfx_draw`.
+//
+// Always packs the 9 exact upstream MIT 5x5 sprites (`falling_leaf_1..5`,
+// `falling_leaf_conifer_1..3`, `falling_snow`) as the guaranteed base set.
+// When running on a live Minecraft 26.4.1 client (or `SimHost` with
+// `sim_push_data_resource`), `build_atlas_from_resources()` also reads the
+// active client `ResourceManager` via `marrow.Data.{list,read}_data_resource`
+// (`DATA_DOMAIN_CLIENT`) and decodes PNGs with pure-Blood `image.decode_png_rgba8`:
+//   - Resource-pack overrides of `fallingleaves:particles/falling_leaf.json`,
+//     `falling_leaf_conifer.json`, and `falling_snow.json`
+//   - Vanilla `minecraft:particles/cherry_leaves.json` (`cherry_0..11.png`) for
+//     `ParticleImplementation.Cherry` (zero bundled Mojang PNGs!)
+//   - Vanilla `minecraft:particles/tinted_leaves.json` (`leaf_0..11.png`) for
+//     `useVanillaTextures = true` (zero bundled Mojang PNGs!)
+//   - Custom per-block resource-pack sprite sets at
+//     `assets/fallingleaves/particles/block/<ns>/<path>.json`
+//     (matching upstream `ParticleSpriteManagerMixin` and `Leaves.CUSTOM_LEAVES`).
+//
+// Sprites are shelf-packed with 1 px transparent padding to avoid UV bleed.
+// Animated vertical strips (`h > w && h % w == 0`) are cropped to frame 0 (`w x w`).
+
+/// Width and height of the square RGBA8 particle atlas in texels.
+pub const ATLAS_SIZE: u32 = 256u32
+/// Maximum sprite slots packed into one atlas.
+pub const MAX_ATLAS_SPRITES: u64 = 256u64
+/// Maximum custom per-block sprite sets (`particles/block/<ns>/<path>.json`).
+pub const MAX_CUSTOM_BLOCK_SETS: u64 = 128u64
+/// Maximum textures loaded from a single particle descriptor JSON.
+pub const MAX_TEXTURES_PER_SET: u64 = 32u64
+/// Maximum width or height (in texels) accepted for a single resource-pack particle PNG.
+pub const MAX_SPRITE_DIM: u32 = 64u32
+/// Maximum raw bytes read for a single particle descriptor JSON.
+pub const MAX_DESC_BYTES: u64 = 16_384u64
+/// Maximum raw bytes read for a single particle PNG.
+pub const MAX_PNG_BYTES: u64 = 131_072u64
+/// Maximum raw bytes read for a `list_data_resources` listing.
+pub const MAX_LISTING_BYTES: u64 = 262_144u64
+
+/// Normalized UV rectangle `(u0, v0, u1, v1)` inside the 256x256 atlas.
+@derive(Copy, Eq)
+pub struct SpriteUv {
+    /// Left U coordinate (`0.0..=1.0`).
+    pub u0: f32
+    /// Top V coordinate (`0.0..=1.0`).
+    pub v0: f32
+    /// Right U coordinate (`0.0..=1.0`).
+    pub u1: f32
+    /// Bottom V coordinate (`0.0..=1.0`).
+    pub v1: f32
+}
+
+/// Contiguous slice `[start .. start + count)` of sprite slots inside `SpriteAtlas.uvs`.
+@derive(Copy, Eq)
+pub struct SpriteRange {
+    /// First sprite slot index.
+    pub start: u16
+    /// Number of sprites in the set (`0` when absent).
+    pub count: u16
+}
+
+/// Custom per-block sprite set loaded from `fallingleaves:particles/block/<ns>/<path>.json`.
+@derive(Copy, Eq)
+pub struct CustomBlockSprites {
+    /// `xxh64("<ns>:<path>", 0)` of the target block.
+    pub block_hash: u64
+    /// Sprite slot range in `SpriteAtlas.uvs`.
+    pub range: SpriteRange
+}
+
+/// Metadata table for the currently uploaded 256x256 particle sprite atlas.
+pub struct SpriteAtlas {
+    /// UV rectangle for every packed sprite slot.
+    pub uvs: Vec<SpriteUv>
+    /// Active `fallingleaves:falling_leaf` sprite range.
+    pub regular: SpriteRange
+    /// Active `fallingleaves:falling_leaf_conifer` sprite range.
+    pub conifer: SpriteRange
+    /// Active `fallingleaves:falling_snow` sprite range.
+    pub snow: SpriteRange
+    /// Active `minecraft:cherry_leaves` sprite range (`count == 0` if unavailable).
+    pub cherry: SpriteRange
+    /// Active `minecraft:tinted_leaves` sprite range (`count == 0` if unavailable).
+    pub vanilla_tinted: SpriteRange
+    /// Per-block custom sprite sets (`Leaves.CUSTOM_LEAVES`).
+    pub custom_blocks: Vec<CustomBlockSprites>
+    /// `true` when loaded from live `DATA_DOMAIN_CLIENT` resources.
+    pub loaded_from_resources: bool
+}
+
+/// Shelf-packing builder producing a `256x256` RGBA8 buffer and matching `SpriteAtlas`.
+pub struct AtlasBuilder {
+    /// Tightly packed `256 * 256 * 4` RGBA8 texels.
+    pub rgba: Vec<u8>
+    /// Recorded UV rectangles.
+    pub uvs: Vec<SpriteUv>
+    /// Current shelf X cursor.
+    pub cur_x: u32
+    /// Current shelf Y cursor.
+    pub cur_y: u32
+    /// Tallest sprite on the current shelf.
+    pub row_h: u32
+}
+
+/// Allocates a blank transparent `256x256` `AtlasBuilder`.
+pub fn AtlasBuilder.new() -> AtlasBuilder {
+    let total: u64 = ATLAS_SIZE.to_u64() * ATLAS_SIZE.to_u64() * 4u64
+    AtlasBuilder {
+        rgba: Vec.filled<u8>(total, 0u8)
+        uvs: Vec.with_capacity<SpriteUv>(64u64)
+        cur_x: 1u32
+        cur_y: 1u32
+        row_h: 0u32
+    }
+}
+
+/// Packs a straight-alpha RGBA8 sprite of size `w x h` into the atlas with 1 px padding.
+/// Returns the assigned slot index, or `.None` if full or invalid.
+pub fn AtlasBuilder.pack_rgba(mut b: AtlasBuilder, w: u32, h: u32, pixels: [u8]) -> Option<u16> {
+    if w == 0u32 || h == 0u32 || w > MAX_SPRITE_DIM || h > MAX_SPRITE_DIM {
+        return .None
+    }
+    if b.uvs.len() >= MAX_ATLAS_SPRITES {
+        return .None
+    }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    if pixels.len() < need {
+        return .None
+    }
+    if b.cur_x + w + 1u32 > ATLAS_SIZE {
+        b.cur_x = 1u32
+        b.cur_y = b.cur_y + b.row_h + 1u32
+        b.row_h = 0u32
+    }
+    if b.cur_y + h + 1u32 > ATLAS_SIZE {
+        return .None
+    }
+    let ox: u32 = b.cur_x
+    let oy: u32 = b.cur_y
+    let stride: u64 = ATLAS_SIZE.to_u64()
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let si: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let di: u64 = ((oy + y).to_u64() * stride + (ox + x).to_u64()) * 4u64
+            b.rgba[di] = pixels[si]
+            b.rgba[di + 1u64] = pixels[si + 1u64]
+            b.rgba[di + 2u64] = pixels[si + 2u64]
+            b.rgba[di + 3u64] = pixels[si + 3u64]
+            x += 1u32
+        }
+        y += 1u32
+    }
+    b.cur_x = ox + w + 1u32
+    if h > b.row_h {
+        b.row_h = h
+    }
+    let inv: f32 = 1.0f32 / ATLAS_SIZE.to_f32()
+    let slot: u16 = b.uvs.len().to_u16()
+    b.uvs.push(SpriteUv {
+        u0: ox.to_f32() * inv
+        v0: oy.to_f32() * inv
+        u1: (ox + w).to_f32() * inv
+        v1: (oy + h).to_f32() * inv
+    })
+    .Some(slot)
+}
+
+// Encodes one exact 5x5 upstream MIT grayscale-with-alpha sprite from 25 ASCII chars:
+//   '.' = transparent (0x00), 'a' = 0xA3, 'b' = 0xB7, 'c' = 0xCC, 'd' = 0xDD, 'f' = 0xFF.
+priv fn pack_builtin_5x5(mut b: AtlasBuilder, pattern: str) -> Option<u16> {
+    let px: [u8; 100] = [0u8; 100]
+    if pattern.len() != 25u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < 25u64 {
+        let ch: u8 = pattern.byte(i)
+        let (v, a): (u8, u8) = if ch == 'a' {
+            (0xA3u8, 0xFFu8)
+        } else if ch == 'b' {
+            (0xB7u8, 0xFFu8)
+        } else if ch == 'c' {
+            (0xCCu8, 0xFFu8)
+        } else if ch == 'd' {
+            (0xDDu8, 0xFFu8)
+        } else if ch == 'f' {
+            (0xFFu8, 0xFFu8)
+        } else {
+            (0x00u8, 0x00u8)
+        }
+        let o: u64 = i * 4u64
+        px[o] = v
+        px[o + 1u64] = v
+        px[o + 2u64] = v
+        px[o + 3u64] = a
+        i += 1u64
+    }
+    b.pack_rgba(5u32, 5u32, px)
+}
+
+priv fn pack_builtin_defaults(mut b: AtlasBuilder) -> (SpriteRange, SpriteRange, SpriteRange) {
+    let reg_start: u16 = b.uvs.len().to_u16()
+    // Exact pixels of `assets/fallingleaves/textures/particle/falling_leaf_1..5.png`.
+    let _1: Option<u16> = pack_builtin_5x5(mut b, "...d...dc..cad..ac..b....")
+    let _2: Option<u16> = pack_builtin_5x5(mut b, "..dc..db...cac...db....a.")
+    let _3: Option<u16> = pack_builtin_5x5(mut b, ".....cdc...dbc...cab....c")
+    let _4: Option<u16> = pack_builtin_5x5(mut b, "cc....ac....dc..daa..cc..")
+    let _5: Option<u16> = pack_builtin_5x5(mut b, ".dfd..bd..ccbd...a....c..")
+    let reg: SpriteRange = SpriteRange { start: reg_start, count: (b.uvs.len().to_u16() - reg_start) }
+
+    let con_start: u16 = b.uvs.len().to_u16()
+    // Exact pixels of `assets/fallingleaves/textures/particle/falling_leaf_conifer_1..3.png`.
+    let _6: Option<u16> = pack_builtin_5x5(mut b, "..f..f.a.f.afa...a....a..")
+    let _7: Option<u16> = pack_builtin_5x5(mut b, "....f..af...fa.af...fa...")
+    let _8: Option<u16> = pack_builtin_5x5(mut b, "f.f...faf.fafa..faa.....a")
+    let con: SpriteRange = SpriteRange { start: con_start, count: (b.uvs.len().to_u16() - con_start) }
+
+    let snw_start: u16 = b.uvs.len().to_u16()
+    // Exact pixel of `assets/fallingleaves/textures/particle/falling_snow.png`.
+    let _9: Option<u16> = pack_builtin_5x5(mut b, "............f............")
+    let snw: SpriteRange = SpriteRange { start: snw_start, count: (b.uvs.len().to_u16() - snw_start) }
+
+    (reg, con, snw)
+}
+
+/// Builds the built-in 9-sprite MIT fallback atlas and its `256x256` RGBA8 pixel buffer.
+pub fn build_builtin_atlas() -> (SpriteAtlas, Vec<u8>) {
+    let b: AtlasBuilder = AtlasBuilder.new()
+    let (reg, con, snw): (SpriteRange, SpriteRange, SpriteRange) = pack_builtin_defaults(mut b)
+    let atlas: SpriteAtlas = SpriteAtlas {
+        uvs: move b.uvs
+        regular: reg
+        conifer: con
+        snow: snw
+        cherry: SpriteRange { start: 0u16, count: 0u16 }
+        vanilla_tinted: SpriteRange { start: 0u16, count: 0u16 }
+        custom_blocks: Vec.new<CustomBlockSprites>()
+        loaded_from_resources: false
+    }
+    (move atlas, move b.rgba)
+}
+
+/// Creates an initial `SpriteAtlas` metadata table with the 9 built-in MIT sprites.
+pub fn SpriteAtlas.builtin() -> SpriteAtlas {
+    let (atlas, _rgba): (SpriteAtlas, Vec<u8>) = build_builtin_atlas()
+    atlas
+}
+
+/// Returns the UV rectangle for `slot`, falling back safely to slot `0` (or zeros if empty).
+@budget(max_heap_allocs: 0)
+pub fn SpriteAtlas.uv_of(a: SpriteAtlas, slot: u16) -> SpriteUv {
+    let idx: u64 = slot.to_u64()
+    if idx < a.uvs.len() {
+        a.uvs[idx]
+    } else if a.uvs.len() > 0u64 {
+        a.uvs[0u64]
+    } else {
+        SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: 0.0f32, v1: 0.0f32 }
+    }
+}
+
+/// Finds a custom per-block sprite range for `block_hash`, if registered by a resource pack.
+@budget(max_heap_allocs: 0)
+pub fn SpriteAtlas.find_custom(a: SpriteAtlas, block_hash: u64) -> Option<SpriteRange> {
+    if block_hash == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < a.custom_blocks.len() {
+        if a.custom_blocks[i].block_hash == block_hash && a.custom_blocks[i].range.count > 0u16 {
+            return .Some(a.custom_blocks[i].range)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_from_range(r: SpriteRange, fallback: SpriteRange, mut rng: JavaRandom) -> u16 {
+    let use_r: SpriteRange = if r.count > 0u16 { r } else { fallback }
+    if use_r.count <= 1u16 {
+        return use_r.start
+    }
+    let off: i32 = rng.next_int(use_r.count.to_i32())
+    (use_r.start.to_u32() + off.to_u32()).to_u16()
+}
+
+/// Selects a random sprite slot matching upstream `FallingLeafParticle.BlockStateFactory`.
+@budget(max_heap_allocs: 0)
+pub fn SpriteAtlas.pick_sprite(
+    a: SpriteAtlas,
+    kind: LeafParticleKind,
+    block_hash: u64,
+    use_vanilla_textures: bool,
+    mut rng: JavaRandom,
+) -> u16 {
+    match kind {
+        .FallingCherry => pick_from_range(a.cherry, a.regular, mut rng),
+        .FallingSnow => pick_from_range(a.snow, a.regular, mut rng),
+        .FallingConiferLeaf => {
+            if a.find_custom(block_hash) is .Some(cr) {
+                pick_from_range(cr, a.conifer, mut rng)
+            } else {
+                pick_from_range(a.conifer, a.regular, mut rng)
+            }
+        },
+        .FallingLeaf => {
+            if a.find_custom(block_hash) is .Some(cr) {
+                pick_from_range(cr, a.regular, mut rng)
+            } else if use_vanilla_textures && a.vanilla_tinted.count > 0u16 {
+                pick_from_range(a.vanilla_tinted, a.regular, mut rng)
+            } else {
+                pick_from_range(a.regular, a.regular, mut rng)
+            }
+        },
+    }
+}
+
+/// Parses a Minecraft particle descriptor JSON (`{"textures": ["ns:path", ...]}`)
+/// fail-closed, returning up to `MAX_TEXTURES_PER_SET` valid texture identifiers.
+pub fn parse_particle_textures_json(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = raw.len()
+    if n == 0u64 || n > MAX_DESC_BYTES {
+        return out
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => return out,
+    }
+    let key_pos: u64 = try {
+        text.find("\"textures\"")?
+    } catch {
+        NotFound { .. } => return out,
+    }
+    let i: u64 = key_pos + 10u64
+    while i < n && is_json_ws(raw[i]) { i += 1u64 }
+    if i >= n || raw[i] != ':' { return out }
+    i += 1u64
+    while i < n && is_json_ws(raw[i]) { i += 1u64 }
+    if i >= n || raw[i] != '[' { return out }
+    i += 1u64
+    while i < n && out.len() < MAX_TEXTURES_PER_SET {
+        while i < n && (is_json_ws(raw[i]) || raw[i] == ',') { i += 1u64 }
+        if i >= n || raw[i] == ']' { break }
+        if raw[i] != '"' { return Vec.new<str>() }
+        i += 1u64
+        let start: u64 = i
+        let ok_ascii: bool = true
+        while i < n && raw[i] != '"' {
+            let b: u8 = raw[i]
+            if b == '\\' || b < 0x20u8 || b >= 0x7Fu8 {
+                ok_ascii = false
+            }
+            i += 1u64
+        }
+        if i >= n || raw[i] != '"' { return Vec.new<str>() }
+        if ok_ascii && i > start && (i - start) <= 160u64 {
+            let tok: str = text[start..i].clone()
+            let norm: str = normalize_identifier(tok)
+            if norm.len() > 0u64 {
+                out.push(move norm)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Converts a particle sprite ID (`"ns:foo/bar"`) into its client resource ID
+/// (`"ns:textures/particle/foo/bar.png"`). Returns `""` when malformed.
+pub fn particle_sprite_to_png_id(sprite_id: str) -> str {
+    let norm: str = normalize_identifier(sprite_id)
+    if norm.len() == 0u64 {
+        return ""
+    }
+    let colon: u64 = try {
+        norm.find(":")?
+    } catch {
+        NotFound { .. } => return "",
+    }
+    let ns: str = norm[0u64..colon].clone()
+    let path: str = norm[(colon + 1u64)..norm.len()].clone()
+    if path.contains("..") {
+        return ""
+    }
+    "${ns}:textures/particle/${path}.png"
+}
+
+/// Parses a `fallingleaves:particles/block/<ns>/<path>.json` resource ID into
+/// `"<ns>:<path>"`, returning `.None` if the ID does not match that prefix/suffix.
+pub fn parse_custom_block_particle_id(res_id: str) -> Option<str> {
+    let prefix: str = "fallingleaves:particles/block/"
+    let suffix: str = ".json"
+    if !res_id.starts_with(prefix) || !res_id.ends_with(suffix) {
+        return .None
+    }
+    if res_id.len() <= prefix.len() + suffix.len() + 2u64 {
+        return .None
+    }
+    let inner: str = res_id[prefix.len()..(res_id.len() - suffix.len())].clone()
+    let slash: u64 = try {
+        inner.find("/")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    if slash == 0u64 || slash + 1u64 >= inner.len() {
+        return .None
+    }
+    let ns: str = inner[0u64..slash].clone()
+    let path: str = inner[(slash + 1u64)..inner.len()].clone()
+    let full: str = "${ns}:${path}"
+    if is_valid_identifier(full) {
+        .Some(move full)
+    } else {
+        .None
+    }
+}
+
+/// Decodes a PNG byte slice and packs frame 0 (cropping vertical animation strips
+/// where `h > w && h % w == 0`) into `b`. Returns the slot index or `.None`.
+pub fn pack_png_sprite(mut b: AtlasBuilder, png_bytes: [u8]) -> Option<u16> {
+    if png_bytes.len() < 24u64 || png_bytes.len() > MAX_PNG_BYTES {
+        return .None
+    }
+    let img: image.RgbaImage = try {
+        image.decode_png_rgba8(png_bytes)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let w: u32 = img.width
+    let h_raw: u32 = img.height
+    if w == 0u32 || h_raw == 0u32 || w > MAX_SPRITE_DIM {
+        return .None
+    }
+    let h: u32 = if h_raw > w && (h_raw % w) == 0u32 { w } else { h_raw }
+    if h > MAX_SPRITE_DIM {
+        return .None
+    }
+    b.pack_rgba(w, h, img.pixels.view_of())
+}
+
+priv fn list_client_resources(dir_prefix: str, suffix: str) -> Vec<(str, u32)> needs { marrow.Data } {
+    let out: Vec<(str, u32)> = Vec.new<(str, u32)>()
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_CLIENT, dir_prefix, suffix, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_LISTING_BYTES {
+        return out
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_CLIENT, dir_prefix, suffix, mut buf)
+    if got <= 0i64 || got.to_u64() > buf.len() {
+        return out
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..got.to_u64()])?
+    } catch {
+        std.Malformed { .. } => return out,
+    }
+    let lines: Vec<str> = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].trim()
+        if line.len() > 2u64 {
+            let tab_opt: Option<u64> = try {
+                .Some(line.find("\t")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if tab_opt is .Some(tab) {
+                if tab > 0u64 && tab + 1u64 < line.len() {
+                    let id: str = line[0u64..tab].clone()
+                    let d_str: str = line[(tab + 1u64)..line.len()].clone()
+                    let depth: u64 = try {
+                        std.num.parse_u64(d_str)?
+                    } catch {
+                        std.Malformed { .. } => 0u64,
+                        std.Overflow { .. } => 0u64,
+                    }
+                    if depth >= 1u64 && depth <= 1024u64 {
+                        out.push((move id, depth.to_u32()))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_depth(listing: [(str, u32)], id: str) -> u32 {
+    let i: u64 = 0u64
+    while i < listing.len() {
+        if listing[i].0 == id {
+            return listing[i].1
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+priv fn read_top_client_resource(id: str, depth: u32, max_bytes: u64) -> Option<Vec<u8>> needs { marrow.Data } {
+    if depth == 0u32 {
+        return .None
+    }
+    let layer: u32 = depth - 1u32
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, layer, mut empty)
+    if total <= 0i64 || total.to_u64() > max_bytes {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, layer, mut buf)
+    if got <= 0i64 || got.to_u64() != buf.len() {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn load_sprite_set(
+    mut b: AtlasBuilder,
+    desc_id: str,
+    desc_listing: [(str, u32)],
+    png_listing: [(str, u32)],
+) -> SpriteRange needs { marrow.Data } {
+    let depth: u32 = find_depth(desc_listing, desc_id)
+    if depth == 0u32 {
+        return SpriteRange { start: 0u16, count: 0u16 }
+    }
+    let .Some(desc_bytes) = read_top_client_resource(desc_id, depth, MAX_DESC_BYTES) else {
+        return SpriteRange { start: 0u16, count: 0u16 }
+    }
+    let tex_ids: Vec<str> = parse_particle_textures_json(desc_bytes.view_of())
+    if tex_ids.len() == 0u64 {
+        return SpriteRange { start: 0u16, count: 0u16 }
+    }
+    let start: u16 = b.uvs.len().to_u16()
+    let added: u16 = 0u16
+    let i: u64 = 0u64
+    while i < tex_ids.len() {
+        let png_id: str = particle_sprite_to_png_id(tex_ids[i])
+        if png_id.len() > 0u64 {
+            let pd: u32 = find_depth(png_listing, png_id)
+            if pd > 0u32 {
+                if read_top_client_resource(png_id, pd, MAX_PNG_BYTES) is .Some(png_bytes) {
+                    if pack_png_sprite(mut b, png_bytes.view_of()) is .Some(_slot) {
+                        added += 1u16
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    SpriteRange { start: start, count: added }
+}
+
+/// Builds a fresh `256x256` RGBA8 atlas from the active client `ResourceManager`
+/// (with the 9 built-in MIT sprites retained as fallback when a descriptor is absent).
+/// Returns `(atlas, rgba_pixels)`.
+pub fn build_atlas_from_resources() -> (SpriteAtlas, Vec<u8>) needs { marrow.Data } {
+    let b: AtlasBuilder = AtlasBuilder.new()
+    let (def_reg, def_con, def_snw): (SpriteRange, SpriteRange, SpriteRange) = pack_builtin_defaults(mut b)
+
+    let desc_listing: Vec<(str, u32)> = list_client_resources("particles", ".json")
+    if desc_listing.len() == 0u64 {
+        let atlas: SpriteAtlas = SpriteAtlas {
+            uvs: move b.uvs
+            regular: def_reg
+            conifer: def_con
+            snow: def_snw
+            cherry: SpriteRange { start: 0u16, count: 0u16 }
+            vanilla_tinted: SpriteRange { start: 0u16, count: 0u16 }
+            custom_blocks: Vec.new<CustomBlockSprites>()
+            loaded_from_resources: false
+        }
+        return (move atlas, move b.rgba)
+    }
+    let png_listing: Vec<(str, u32)> = list_client_resources("textures/particle", ".png")
+
+    let r_reg: SpriteRange = load_sprite_set(mut b, "fallingleaves:particles/falling_leaf.json", desc_listing.view_of(), png_listing.view_of())
+    let r_con: SpriteRange = load_sprite_set(mut b, "fallingleaves:particles/falling_leaf_conifer.json", desc_listing.view_of(), png_listing.view_of())
+    let r_snw: SpriteRange = load_sprite_set(mut b, "fallingleaves:particles/falling_snow.json", desc_listing.view_of(), png_listing.view_of())
+    let r_chr: SpriteRange = load_sprite_set(mut b, "minecraft:particles/cherry_leaves.json", desc_listing.view_of(), png_listing.view_of())
+    let r_tin: SpriteRange = load_sprite_set(mut b, "minecraft:particles/tinted_leaves.json", desc_listing.view_of(), png_listing.view_of())
+
+    let custom: Vec<CustomBlockSprites> = Vec.new<CustomBlockSprites>()
+    let i: u64 = 0u64
+    while i < desc_listing.len() && custom.len() < MAX_CUSTOM_BLOCK_SETS {
+        let rid: str = desc_listing[i].0.clone()
+        if parse_custom_block_particle_id(rid) is .Some(block_id) {
+            let cr: SpriteRange = load_sprite_set(mut b, rid, desc_listing.view_of(), png_listing.view_of())
+            if cr.count > 0u16 {
+                custom.push(CustomBlockSprites {
+                    block_hash: prim.id_hash_full(block_id)
+                    range: cr
+                })
+            }
+        }
+        i += 1u64
+    }
+
+    let atlas: SpriteAtlas = SpriteAtlas {
+        uvs: move b.uvs
+        regular: if r_reg.count > 0u16 { r_reg } else { def_reg }
+        conifer: if r_con.count > 0u16 { r_con } else { def_con }
+        snow: if r_snw.count > 0u16 { r_snw } else { def_snw }
+        cherry: r_chr
+        vanilla_tinted: r_tin
+        custom_blocks: move custom
+        loaded_from_resources: true
+    }
+    (move atlas, move b.rgba)
+}

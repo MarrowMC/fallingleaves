@@ -1,0 +1,874 @@
+namespace fallingleaves
+
+// Zero-allocation client-side `FallingLeafParticle` pool and `Gpu.vfx_draw`
+// renderer matching upstream `randommcsomethin.fallingleaves.particle.FallingLeafParticle`
+// (v2.0.9).
+//
+// Physics fidelity:
+//   - `FALLING_CHERRY`: gravity `0.0175..0.0225`, windCoeff `0.12..0.92`, size `leafSize/2`,
+//     maxRotateSpeed `+- (0.1..0.5) * TAU / 20`, untinted `(1, 1, 1)`.
+//   - `FALLING_SNOW`:   gravity `0.0125..0.0250`, windCoeff `0.10..0.20`, size `leafSize`,
+//     maxRotateSpeed `+- (0.1..0.5) * TAU / 20`, untinted `(1, 1, 1)`.
+//   - `FALLING_LEAF` / `FALLING_CONIFER_LEAF`: gravity `0.08..0.12`, windCoeff `0.6..1.0`,
+//     size `leafSize`, maxRotateSpeed `+- (0.1..2.5) * TAU / 20`, tinted `(r, g, b)`.
+//   - 50% chance to multiply `quadSize` by `1.5f`; `maxRotateTime = (3 + rand(5)) * 20`.
+//   - `FADE_DURATION = 16` ticks (`age >= lifetime + 1 - 16` -> `alpha -= 1/16`).
+//   - Lava contact (`lavaY >= y`): removes leaf and records a `minecraft:lava` pop
+//     (live `ClientLevel.addParticle` dispatch awaits `GAP-VIS-02`).
+//   - Rain weight: `yd -= 0.04 * (gravity + (isRaining && seesSky ? 0.04 : 0))`.
+//   - Water contact (`waterY >= y - 0.1`): first-hit snap if `|waterY - y| < 0.2`,
+//     damping `(0.5, 0.1, 0.5)`, `rotateTime = 0`; subsequent buoyancy
+//     `max(waterY + 0.1 - y, 0) * windCoeff / 30`; non-source flowing-water push
+//     `(flow * 0.4 - vel) * windCoeff / 60`; `WATER_FRICTION = 0.075`.
+//   - Air/ground: spin when `!onGround`, `rotateTime = 0` when `onGround`, exponential
+//     wind lag `(wind - vel) * windCoeff / 60`, `0.2x0.2x0.2` swept AABB collision,
+//     `stuckInGround` when `onGround && |dy| < 1e-5`.
+//   - Rendering: camera-facing `SingleQuadParticle` billboard with interpolated `(x, y, z)`
+//     and `roll`, `Layer.TRANSLUCENT` (`GPU_MAT_VFX_ALPHA`), world-light modulation,
+//     back-to-front shell sort, and a `0.004` vertical lift when `on_ground` to avoid
+//     coplanar Z-fighting when looking straight down.
+
+/// Maximum simultaneously active custom falling-leaf particles.
+pub const MAX_PARTICLES: u64 = 2048u64
+/// Maximum quads submitted in a single `Gpu.vfx_draw` call (`512 * 120 B = 61,440 B`).
+pub const VFX_CHUNK_QUADS: u64 = 512u64
+/// Byte size of one 4-vertex `RibbonVertex` quad (`4 * 24 = 96`).
+pub const VFX_QUAD_BYTES: u64 = 96u64
+/// Upstream `FallingLeafParticle.FADE_DURATION` in ticks.
+pub const FADE_DURATION: i32 = 16i32
+/// Upstream `FallingLeafParticle.WATER_FRICTION`.
+pub const WATER_FRICTION: f64 = 0.075f64
+/// Squared render-cull distance from the camera (`96 * 96 = 9216`).
+pub const RENDER_MAX_DIST_SQ: f64 = 9216.0f64
+/// Tiny render-only Y offset for grounded particles to prevent coplanar Z-fighting at `pitch = 90`.
+pub const GROUND_RENDER_LIFT: f64 = 0.004f64
+/// Small ring cap for pending vanilla client-particle emissions (for tests & `GAP-VIS-02` drain).
+pub const MAX_PENDING_VANILLA: u64 = 64u64
+
+/// One active `FallingLeafParticle` slot (packed `Copy` record in `ParticlePool`).
+@derive(Copy, Eq)
+pub struct LeafParticle {
+    /// `true` while occupied.
+    pub alive: bool
+    /// Particle kind (`FallingLeaf`, `FallingConiferLeaf`, `FallingCherry`, `FallingSnow`).
+    pub kind: LeafParticleKind
+    /// Assigned sprite slot in `SpriteAtlas`.
+    pub sprite_slot: u16
+    /// `true` while floating in water.
+    pub in_water: bool
+    /// `true` after landing on a block surface.
+    pub on_ground: bool
+    /// `true` once grounded with `|dy| < 1e-5` (freezes velocity and movement).
+    pub stuck_in_ground: bool
+    /// Cached block light (`0..=15`).
+    pub block_light: u8
+    /// Cached sky light (`0..=15`).
+    pub sky_light: u8
+    /// Current age in ticks.
+    pub age: i32
+    /// Total lifetime in ticks (`CONFIG.leafLifespan`).
+    pub lifetime: i32
+    /// Elapsed spin-up ticks (`0..=max_rotate_time`).
+    pub rotate_time: i32
+    /// Spin-up ramp duration in ticks (`60..=140`).
+    pub max_rotate_time: i32
+    /// Current world X.
+    pub x: f64
+    /// Current world Y (bottom of the `0.2x0.2x0.2` AABB).
+    pub y: f64
+    /// Current world Z.
+    pub z: f64
+    /// Previous tick world X.
+    pub xo: f64
+    /// Previous tick world Y.
+    pub yo: f64
+    /// Previous tick world Z.
+    pub zo: f64
+    /// Velocity X (blocks/tick).
+    pub xd: f64
+    /// Velocity Y (blocks/tick).
+    pub yd: f64
+    /// Velocity Z (blocks/tick).
+    pub zd: f64
+    /// Gravity factor.
+    pub gravity: f32
+    /// Per-leaf wind/buoyancy/flow drag coefficient.
+    pub wind_coeff: f32
+    /// Peak angular velocity (radians/tick, signed).
+    pub max_rotate_speed: f32
+    /// Current roll angle (radians).
+    pub roll: f32
+    /// Previous tick roll angle (radians).
+    pub o_roll: f32
+    /// Half-extent quad size in blocks.
+    pub quad_size: f32
+    /// Red tint (`0.0..=1.0`).
+    pub r: f32
+    /// Green tint (`0.0..=1.0`).
+    pub g: f32
+    /// Blue tint (`0.0..=1.0`).
+    pub b: f32
+    /// Current opacity (`0.0..=1.0`).
+    pub alpha: f32
+}
+
+/// Returns a zeroed inactive `LeafParticle`.
+@budget(max_heap_allocs: 0)
+pub fn leaf_particle_empty() -> LeafParticle {
+    LeafParticle {
+        alive: false
+        kind: .FallingLeaf
+        sprite_slot: 0u16
+        in_water: false
+        on_ground: false
+        stuck_in_ground: false
+        block_light: 0u8
+        sky_light: 15u8
+        age: 0i32
+        lifetime: DEFAULT_LEAF_LIFESPAN
+        rotate_time: 0i32
+        max_rotate_time: 60i32
+        x: 0.0f64, y: 0.0f64, z: 0.0f64
+        xo: 0.0f64, yo: 0.0f64, zo: 0.0f64
+        xd: 0.0f64, yd: 0.0f64, zd: 0.0f64
+        gravity: 0.1f32
+        wind_coeff: 0.8f32
+        max_rotate_speed: 0.0f32
+        roll: 0.0f32
+        o_roll: 0.0f32
+        quad_size: 0.1f32
+        r: 1.0f32, g: 1.0f32, b: 1.0f32
+        alpha: 1.0f32
+    }
+}
+
+/// Constructs a new `LeafParticle` with exact upstream `FallingLeafParticle` constructor math.
+@budget(max_heap_allocs: 0)
+pub fn make_leaf_particle(
+    kind: LeafParticleKind,
+    sprite_slot: u16,
+    x: f64, y: f64, z: f64,
+    r: f32, g: f32, b: f32,
+    base_leaf_size: f32,
+    lifespan: i32,
+    block_light: u8,
+    sky_light: u8,
+    mut rng: JavaRandom,
+) -> LeafParticle {
+    let (gravity, wind_coeff): (f32, f32) = match kind {
+        .FallingCherry => (0.0175f32 + rng.next_float() * 0.0050f32, 0.12f32 + rng.next_float() * 0.8f32),
+        .FallingSnow => (0.0125f32 + rng.next_float() * 0.0125f32, 0.1f32 + rng.next_float() * 0.1f32),
+        .FallingLeaf => (0.08f32 + rng.next_float() * 0.04f32, 0.6f32 + rng.next_float() * 0.4f32),
+        .FallingConiferLeaf => (0.08f32 + rng.next_float() * 0.04f32, 0.6f32 + rng.next_float() * 0.4f32),
+    }
+
+    let max_rot_time: i32 = (3i32 + rng.next_int(5i32)) * 20i32
+    let sign: f32 = if rng.next_bool() { -1.0f32 } else { 1.0f32 }
+    let max_rot_speed: f32 = if kind == LeafParticleKind.FallingCherry || kind == LeafParticleKind.FallingSnow {
+        sign * (0.1f32 + 0.4f32 * rng.next_float()) * TAU_F32 / 20.0f32
+    } else {
+        sign * (0.1f32 + 2.4f32 * rng.next_float()) * TAU_F32 / 20.0f32
+    }
+
+    let init_roll: f32 = rng.next_float() * TAU_F32
+    let qsize: f32 = if kind == LeafParticleKind.FallingCherry {
+        base_leaf_size / 2.0f32
+    } else {
+        base_leaf_size
+    }
+    if rng.next_bool() {
+        qsize = qsize * 1.5f32
+    }
+
+    LeafParticle {
+        alive: true
+        kind: kind
+        sprite_slot: sprite_slot
+        in_water: false
+        on_ground: false
+        stuck_in_ground: false
+        block_light: if block_light > 15u8 { 15u8 } else { block_light }
+        sky_light: if sky_light > 15u8 { 15u8 } else { sky_light }
+        age: 0i32
+        lifetime: if lifespan < 1i32 { 1i32 } else { lifespan }
+        rotate_time: 0i32
+        max_rotate_time: max_rot_time
+        x: x, y: y, z: z
+        xo: x, yo: y, zo: z
+        xd: 0.0f64, yd: 0.0f64, zd: 0.0f64
+        gravity: gravity
+        wind_coeff: wind_coeff
+        max_rotate_speed: max_rot_speed
+        roll: init_roll
+        o_roll: init_roll
+        quad_size: qsize
+        r: math.clamp_f32(r, 0.0f32, 1.0f32)
+        g: math.clamp_f32(g, 0.0f32, 1.0f32)
+        b: math.clamp_f32(b, 0.0f32, 1.0f32)
+        alpha: 1.0f32
+    }
+}
+
+/// Fluid/weather sample at a particle's `BlockPos` passed into `step_leaf_forces`.
+@derive(Copy, Eq)
+pub struct ParticleEnvSample {
+    /// `true` when the block at `(x, y, z)` contains lava.
+    pub is_lava: bool
+    /// `true` when the block at `(x, y, z)` contains water.
+    pub is_water: bool
+    /// `true` when the fluid is a source block.
+    pub is_fluid_source: bool
+    /// World-space top Y of the fluid (`block_y + fluidState.getHeight`).
+    pub fluid_y: f64
+    /// Normalized horizontal water flow X (only used when `is_water && !is_fluid_source`).
+    pub flow_x: f64
+    /// Normalized horizontal water flow Z.
+    pub flow_z: f64
+    /// `level.isRaining() && level.canSeeSky(blockPos)`.
+    pub rain_on_leaf: bool
+    /// Current `Wind.wind_x`.
+    pub wind_x: f32
+    /// Current `Wind.wind_z`.
+    pub wind_z: f32
+}
+
+/// Outcome of `step_leaf_forces` before collision sweep.
+@derive(Copy, Eq)
+pub enum LeafForceOutcome {
+    /// Particle remains alive; caller sweeps `(p.xd, p.yd, p.zd)` and calls `apply_leaf_move`.
+    Move
+    /// Particle expired naturally (`age >= lifetime`).
+    Expired
+    /// Particle hit lava (`lavaY >= y`); remove and emit `minecraft:lava`.
+    BurnedInLava
+}
+
+/// Pure, zero-allocation first half of `FallingLeafParticle.tick()` (age, fade, lava,
+/// gravity + rain weight, water buoyancy/flow/friction, spin, and wind lag).
+@budget(max_heap_allocs: 0)
+pub fn step_leaf_forces(mut p: LeafParticle, env: ParticleEnvSample) -> LeafForceOutcome {
+    p.xo = p.x
+    p.yo = p.y
+    p.zo = p.z
+    p.o_roll = p.roll
+
+    p.age += 1i32
+    if p.age >= p.lifetime + 1i32 - FADE_DURATION {
+        p.alpha -= 1.0f32 / FADE_DURATION.to_f32()
+        if p.alpha < 0.0f32 {
+            p.alpha = 0.0f32
+        }
+    }
+    if p.age >= p.lifetime {
+        p.alive = false
+        return .Expired
+    }
+
+    if env.is_lava && env.fluid_y >= p.y {
+        p.alive = false
+        return .BurnedInLava
+    }
+
+    let rain_extra: f64 = if env.rain_on_leaf { 0.04f64 } else { 0.0f64 }
+    p.yd -= 0.04f64 * (p.gravity.to_f64() + rain_extra)
+
+    if env.is_water {
+        if env.fluid_y >= p.y - 0.1f64 {
+            if !p.in_water {
+                p.in_water = true
+                if abs_f64(env.fluid_y - p.y) < 0.2f64 {
+                    p.y = env.fluid_y
+                }
+                p.yd *= 0.1f64
+                p.xd *= 0.5f64
+                p.zd *= 0.5f64
+                p.rotate_time = 0i32
+            } else {
+                let raw_depth: f64 = env.fluid_y + 0.1f64 - p.y
+                let depth: f64 = if raw_depth > 0.0f64 { raw_depth } else { 0.0f64 }
+                p.yd += depth * p.wind_coeff.to_f64() / 30.0f64
+            }
+
+            if !env.is_fluid_source {
+                let push_x: f64 = env.flow_x * 0.4f64
+                let push_z: f64 = env.flow_z * 0.4f64
+                let k: f64 = p.wind_coeff.to_f64() / 60.0f64
+                p.xd += (push_x - p.xd) * k
+                p.zd += (push_z - p.zd) * k
+            }
+
+            let drag: f64 = 1.0f64 - WATER_FRICTION
+            p.xd *= drag
+            p.yd *= drag
+            p.zd *= drag
+        }
+    } else {
+        // Intentionally only clears `in_water` outside a water block (matches upstream).
+        p.in_water = false
+
+        if !p.on_ground {
+            let next_rt: i32 = p.rotate_time + 1i32
+            p.rotate_time = if next_rt < p.max_rotate_time { next_rt } else { p.max_rotate_time }
+            let denom: f32 = if p.max_rotate_time > 0i32 { p.max_rotate_time.to_f32() } else { 1.0f32 }
+            p.roll += (p.rotate_time.to_f32() / denom) * p.max_rotate_speed
+        } else {
+            p.rotate_time = 0i32
+        }
+
+        let k: f64 = p.wind_coeff.to_f64() / 60.0f64
+        p.xd += (env.wind_x.to_f64() - p.xd) * k
+        p.zd += (env.wind_z.to_f64() - p.zd) * k
+    }
+
+    .Move
+}
+
+/// Pure, zero-allocation second half of `FallingLeafParticle.move(dx, dy, dz)` after
+/// `collide_particle_aabb_live` has clipped `(old_dx, old_dy, old_dz)` to `(dx, dy, dz)`.
+@budget(max_heap_allocs: 0)
+pub fn apply_leaf_move(
+    mut p: LeafParticle,
+    old_dx: f64, old_dy: f64, old_dz: f64,
+    dx: f64, dy: f64, dz: f64,
+) {
+    if old_dx == 0.0f64 && old_dy == 0.0f64 && old_dz == 0.0f64 {
+        return
+    }
+    if old_dx != dx { p.xd = 0.0f64 }
+    if old_dz != dz { p.zd = 0.0f64 }
+
+    p.on_ground = old_dy != dy && old_dy < 0.0f64
+    if !p.on_ground {
+        p.stuck_in_ground = false
+    } else if !p.stuck_in_ground && abs_f64(dy) < 1.0e-5f64 {
+        p.stuck_in_ground = true
+    }
+
+    if p.stuck_in_ground {
+        p.xd = 0.0f64
+        p.yd = 0.0f64
+        p.zd = 0.0f64
+        return
+    }
+
+    if dx != 0.0f64 || dy != 0.0f64 || dz != 0.0f64 {
+        p.x += dx
+        p.y += dy
+        p.z += dz
+    }
+}
+
+/// World-lighting environment sampled once per client tick from `WorldInfo`.
+@derive(Copy, Eq)
+pub struct LightEnv {
+    /// Active numeric dimension ID.
+    pub dim: i32
+    /// Sky-light brightness multiplier in `[0.0, 1.0]`.
+    pub sky_factor: f32
+}
+
+/// Sort key for back-to-front translucent quad ordering.
+@derive(Copy, Eq)
+pub struct SortEntry {
+    /// Index into `ParticlePool.slots`.
+    pub idx: u32
+    /// Camera-relative squared distance.
+    pub dist_sq: f32
+}
+
+/// Queued vanilla particle request awaiting `GAP-VIS-02` `Gpu.spawn_client_particle`.
+@derive(Copy, Eq)
+pub struct PendingVanillaParticle {
+    /// `xxh64("minecraft:<id>", 0)`.
+    pub particle_hash: u64
+    /// World X.
+    pub x: f64
+    /// World Y.
+    pub y: f64
+    /// World Z.
+    pub z: f64
+    /// `true` when `tint_argb` should be passed as `ColorParticleOption`.
+    pub is_tinted: bool
+    /// Packed `0xAARRGGBB` tint when `is_tinted` is `true`.
+    pub tint_argb: u32
+}
+
+/// Pre-allocated, zero-alloc-per-tick/frame pool of `LeafParticle`s and VFX staging buffers.
+pub struct ParticlePool {
+    /// Dense active prefix `slots[0..count]`.
+    pub slots: Vec<LeafParticle>
+    /// Number of currently active particles.
+    pub count: u64
+    /// Pre-allocated back-to-front sort keys (`MAX_PARTICLES`).
+    pub order: Vec<SortEntry>
+    /// Pre-allocated 24-byte `RibbonVertex` staging buffer (`MAX_PARTICLES * 96` B).
+    pub verts: Vec<u8>
+    /// Pre-allocated local index buffer for one `VFX_CHUNK_QUADS` draw (`512 * 6` `u32`s).
+    pub chunk_indices: Vec<u32>
+    /// Total custom particles spawned in the current world session.
+    pub total_spawned: u64
+    /// Total `FallingLeaf` spawned.
+    pub spawned_regular: u64
+    /// Total `FallingConiferLeaf` spawned.
+    pub spawned_conifer: u64
+    /// Total `FallingCherry` spawned.
+    pub spawned_cherry: u64
+    /// Total `FallingSnow` spawned.
+    pub spawned_snow: u64
+    /// Total spawns dropped because the pool was full (`MAX_PARTICLES`).
+    pub total_dropped: u64
+    /// Total leaves removed by touching lava (awaiting `GAP-VIS-02` for `minecraft:lava` pop).
+    pub total_lava_burned: u64
+    /// Total `VANILLA` leaf spawns requested (awaiting `GAP-VIS-02` + `GAP-VIS-05`).
+    pub total_vanilla_requested: u64
+    /// Bounded buffer of pending vanilla particle requests (cleared each tick).
+    pub pending_vanilla: Vec<PendingVanillaParticle>
+    /// Active count in `pending_vanilla`.
+    pub pending_vanilla_count: u64
+}
+
+/// Allocates a `ParticlePool` with all buffers pre-sized (no runtime heap growth).
+pub fn ParticlePool.new() -> ParticlePool {
+    let idxs: Vec<u32> = Vec.with_capacity<u32>(VFX_CHUNK_QUADS * 6u64)
+    let q: u64 = 0u64
+    while q < VFX_CHUNK_QUADS {
+        let bv: u32 = (q * 4u64).to_u32()
+        idxs.push(bv)
+        idxs.push(bv + 1u32)
+        idxs.push(bv + 2u32)
+        idxs.push(bv)
+        idxs.push(bv + 2u32)
+        idxs.push(bv + 3u32)
+        q += 1u64
+    }
+    let empty_pv: PendingVanillaParticle = PendingVanillaParticle {
+        particle_hash: 0u64, x: 0.0f64, y: 0.0f64, z: 0.0f64, is_tinted: false, tint_argb: 0u32
+    }
+    ParticlePool {
+        slots: Vec.filled<LeafParticle>(MAX_PARTICLES, leaf_particle_empty())
+        count: 0u64
+        order: Vec.filled<SortEntry>(MAX_PARTICLES, SortEntry { idx: 0u32, dist_sq: 0.0f32 })
+        verts: Vec.filled<u8>(MAX_PARTICLES * VFX_QUAD_BYTES, 0u8)
+        chunk_indices: move idxs
+        total_spawned: 0u64
+        spawned_regular: 0u64
+        spawned_conifer: 0u64
+        spawned_cherry: 0u64
+        spawned_snow: 0u64
+        total_dropped: 0u64
+        total_lava_burned: 0u64
+        total_vanilla_requested: 0u64
+        pending_vanilla: Vec.filled<PendingVanillaParticle>(MAX_PENDING_VANILLA, empty_pv)
+        pending_vanilla_count: 0u64
+    }
+}
+
+/// Clears all active particles and resets session counters without freeing buffers.
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.clear(mut pool: ParticlePool) {
+    let i: u64 = 0u64
+    while i < pool.count {
+        pool.slots[i].alive = false
+        i += 1u64
+    }
+    pool.count = 0u64
+    pool.pending_vanilla_count = 0u64
+}
+
+/// Clears per-tick pending vanilla particle requests at the start of a tick.
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.begin_tick(mut pool: ParticlePool) {
+    pool.pending_vanilla_count = 0u64
+}
+
+/// Inserts `p` into the pool (rejecting non-finite coordinates). Returns `true` if accepted.
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.spawn(mut pool: ParticlePool, p: LeafParticle) -> bool {
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+        return false
+    }
+    if pool.count >= MAX_PARTICLES {
+        pool.total_dropped += 1u64
+        return false
+    }
+    pool.slots[pool.count] = p
+    pool.count += 1u64
+    pool.total_spawned += 1u64
+    match p.kind {
+        .FallingLeaf => { pool.spawned_regular += 1u64 },
+        .FallingConiferLeaf => { pool.spawned_conifer += 1u64 },
+        .FallingCherry => { pool.spawned_cherry += 1u64 },
+        .FallingSnow => { pool.spawned_snow += 1u64 },
+    }
+    true
+}
+
+/// Records a pending vanilla client-particle request (for `GAP-VIS-02` drain and tests).
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.queue_vanilla(mut pool: ParticlePool, req: PendingVanillaParticle) {
+    if pool.pending_vanilla_count < MAX_PENDING_VANILLA {
+        pool.pending_vanilla[pool.pending_vanilla_count] = req
+        pool.pending_vanilla_count += 1u64
+    }
+}
+
+/// Steps all active particles against a flat/synthetic environment (zero-alloc unit-test helper).
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.tick_flat(
+    mut pool: ParticlePool,
+    env: ParticleEnvSample,
+    has_floor: bool,
+    floor_y: f64,
+    lava_hash: u64,
+) {
+    let i: u64 = 0u64
+    while i < pool.count {
+        let p: LeafParticle = pool.slots[i]
+        let out: LeafForceOutcome = step_leaf_forces(mut p, env)
+        let keep: bool = match out {
+            .Expired => false,
+            .BurnedInLava => {
+                pool.total_lava_burned += 1u64
+                pool.queue_vanilla(PendingVanillaParticle {
+                    particle_hash: lava_hash, x: p.x, y: p.y, z: p.z, is_tinted: false, tint_argb: 0u32
+                })
+                false
+            },
+            .Move => {
+                let odx: f64 = p.xd
+                let ody: f64 = p.yd
+                let odz: f64 = p.zd
+                let dy: f64 = if has_floor && ody < 0.0f64 && p.y >= floor_y - 1.0e-7f64 && p.y + ody < floor_y {
+                    floor_y - p.y
+                } else {
+                    ody
+                }
+                apply_leaf_move(mut p, odx, ody, odz, odx, dy, odz)
+                true
+            },
+        }
+        if keep {
+            pool.slots[i] = p
+            i += 1u64
+        } else {
+            let last: u64 = pool.count - 1u64
+            if i != last {
+                pool.slots[i] = pool.slots[last]
+            }
+            pool.slots[last].alive = false
+            pool.count = last
+        }
+    }
+}
+
+/// Steps all active particles against live `WorldRead` fluids, collision boxes, sky, and light.
+pub fn ParticlePool.tick_live(
+    mut pool: ParticlePool,
+    dim: i32,
+    is_raining: bool,
+    wind_x: f32,
+    wind_z: f32,
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+) needs { marrow.WorldRead, marrow.Data } {
+    let i: u64 = 0u64
+    while i < pool.count {
+        let p: LeafParticle = pool.slots[i]
+        let bx: i32 = floor_i32(p.x)
+        let by: i32 = floor_i32(p.y)
+        let bz: i32 = floor_i32(p.z)
+
+        let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+        let cur: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, sid)
+        let is_lava: bool = (cur.flags & BC_LAVA) != 0u16
+        let is_water: bool = (cur.flags & BC_WATER) != 0u16
+        let is_src: bool = (cur.flags & BC_FLUID_SOURCE) != 0u16
+        let fluid_y: f64 = 0.0f64
+        let flow_x: f64 = 0.0f64
+        let flow_z: f64 = 0.0f64
+
+        if is_lava {
+            fluid_y = by.to_f64() + compute_fluid_height_live(mut cache, kh, cfg, spawners, tags_ready, dim, bx, by, bz, cur, BC_LAVA)
+        } else if is_water {
+            fluid_y = by.to_f64() + compute_fluid_height_live(mut cache, kh, cfg, spawners, tags_ready, dim, bx, by, bz, cur, BC_WATER)
+            if !is_src && fluid_y >= p.y - 0.1f64 {
+                let (fx, fz): (f64, f64) = compute_water_flow_live(mut cache, kh, cfg, spawners, tags_ready, dim, bx, by, bz, cur)
+                flow_x = fx
+                flow_z = fz
+            }
+        }
+
+        let rain_on: bool = is_raining && marrow.WorldRead.sees_sky(dim, bx, by, bz)
+        let env: ParticleEnvSample = ParticleEnvSample {
+            is_lava: is_lava
+            is_water: is_water
+            is_fluid_source: is_src
+            fluid_y: fluid_y
+            flow_x: flow_x
+            flow_z: flow_z
+            rain_on_leaf: rain_on
+            wind_x: wind_x
+            wind_z: wind_z
+        }
+
+        let out: LeafForceOutcome = step_leaf_forces(mut p, env)
+        let keep: bool = match out {
+            .Expired => false,
+            .BurnedInLava => {
+                pool.total_lava_burned += 1u64
+                pool.queue_vanilla(PendingVanillaParticle {
+                    particle_hash: kh.part_lava, x: p.x, y: p.y, z: p.z, is_tinted: false, tint_argb: 0u32
+                })
+                false
+            },
+            .Move => {
+                let odx: f64 = p.xd
+                let ody: f64 = p.yd
+                let odz: f64 = p.zd
+                if odx != 0.0f64 || ody != 0.0f64 || odz != 0.0f64 {
+                    let (dx, dy, dz): (f64, f64, f64) = collide_particle_aabb_live(
+                        mut cache, kh, cfg, spawners, tags_ready, dim, p.x, p.y, p.z, odx, ody, odz,
+                    )
+                    apply_leaf_move(mut p, odx, ody, odz, dx, dy, dz)
+                }
+                let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(dim, floor_i32(p.x), floor_i32(p.y), floor_i32(p.z))
+                p.block_light = if bl > 15u8 { 15u8 } else { bl }
+                p.sky_light = if sl > 15u8 { 15u8 } else { sl }
+                true
+            },
+        }
+
+        if keep {
+            pool.slots[i] = p
+            i += 1u64
+        } else {
+            let last: u64 = pool.count - 1u64
+            if i != last {
+                pool.slots[i] = pool.slots[last]
+            }
+            pool.slots[last].alive = false
+            pool.count = last
+        }
+    }
+}
+
+/// Computes `LightEnv` from `WorldInfo` (or daytime Overworld defaults when absent).
+@budget(max_heap_allocs: 0)
+pub fn light_env_from_world(dim: i32, info_opt: Option<marrow.WorldInfo>) -> LightEnv {
+    if dim == -1i32 || dim == 1i32 {
+        return LightEnv { dim: dim, sky_factor: 0.0f32 }
+    }
+    let .Some(info) = info_opt else {
+        return LightEnv { dim: dim, sky_factor: 1.0f32 }
+    }
+    let tod_raw: i64 = info.day_time % 24_000i64
+    let tod: i64 = if tod_raw < 0i64 { tod_raw + 24_000i64 } else { tod_raw }
+    let angle: f64 = ((tod.to_f64() - 6000.0f64) / 24_000.0f64) * TAU_F64
+    let sun: f32 = math.clamp_f32((std.f64.cos(angle) * 2.0f64 + 0.5f64).to_f32(), 0.0f32, 1.0f32)
+    let rain: f32 = math.clamp_f32(info.rain, 0.0f32, 1.0f32)
+    let thunder: f32 = math.clamp_f32(info.thunder, 0.0f32, 1.0f32)
+    let weather: f32 = (1.0f32 - rain * 0.3125f32) * (1.0f32 - thunder * 0.3125f32)
+    let sky: f32 = math.clamp_f32(0.18f32 + 0.82f32 * sun * weather, 0.18f32, 1.0f32)
+    LightEnv { dim: dim, sky_factor: sky }
+}
+
+/// Evaluates an RGB world-light multiplier `(r, g, b)` in `[0.0, 1.0]` using vanilla's
+/// `f / (4 - 3*f)` brightness curve with subtle warm tint on block light.
+@budget(max_heap_allocs: 0)
+pub fn compute_world_light_rgb(env: LightEnv, block_light: u8, sky_light: u8) -> (f32, f32, f32) {
+    let bf: f32 = math.clamp_f32(block_light.to_f32() / 15.0f32, 0.0f32, 1.0f32)
+    let sf: f32 = math.clamp_f32(sky_light.to_f32() / 15.0f32, 0.0f32, 1.0f32)
+    let ambient: f32 = if env.dim == -1i32 { 0.18f32 } else if env.dim == 1i32 { 0.25f32 } else { 0.08f32 }
+    let bc: f32 = bf / (4.0f32 - 3.0f32 * bf)
+    let sc: f32 = (sf / (4.0f32 - 3.0f32 * sf)) * env.sky_factor
+    let br: f32 = bc
+    let bg: f32 = bc * 0.92f32
+    let bb: f32 = bc * 0.78f32
+    let lr: f32 = math.clamp_f32(ambient + (1.0f32 - ambient) * (if br > sc { br } else { sc }), 0.0f32, 1.0f32)
+    let lg: f32 = math.clamp_f32(ambient + (1.0f32 - ambient) * (if bg > sc { bg } else { sc }), 0.0f32, 1.0f32)
+    let lb: f32 = math.clamp_f32(ambient + (1.0f32 - ambient) * (if bb > sc { bb } else { sc }), 0.0f32, 1.0f32)
+    (lr, lg, lb)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn to_u8_unorm(v: f32) -> u8 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        0u8
+    } else if v >= 1.0f32 {
+        255u8
+    } else {
+        std.f32.floor(v * 255.0f32 + 0.5f32).to_u8()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_f32_le(mut dst: [u8], off: u64, v: f32) {
+    let bits: u32 = v.to_bits()
+    dst[off] = (bits & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_vfx_vert(
+    mut dst: [u8], off: u64,
+    x: f32, y: f32, z: f32,
+    u: f32, v: f32,
+    r: u8, g: u8, b: u8, a: u8,
+) {
+    put_f32_le(mut dst, off, x)
+    put_f32_le(mut dst, off + 4u64, y)
+    put_f32_le(mut dst, off + 8u64, z)
+    put_f32_le(mut dst, off + 12u64, u)
+    put_f32_le(mut dst, off + 16u64, v)
+    dst[off + 20u64] = r
+    dst[off + 21u64] = g
+    dst[off + 22u64] = b
+    dst[off + 23u64] = a
+}
+
+/// Computes Minecraft camera `(right, up)` unit vectors from `(yaw_deg, pitch_deg)`.
+@budget(max_heap_allocs: 0)
+pub fn camera_billboard_basis(yaw_deg: f32, pitch_deg: f32) -> (math.V3, math.V3) {
+    let yaw: f64 = yaw_deg.to_f64() * DEG_TO_RAD_F64
+    let pitch: f64 = pitch_deg.to_f64() * DEG_TO_RAD_F64
+    let sy: f64 = std.f64.sin(yaw)
+    let cy: f64 = std.f64.cos(yaw)
+    let sp: f64 = std.f64.sin(pitch)
+    let cp: f64 = std.f64.cos(pitch)
+    let right: math.V3 = math.v3((-cy).to_f32(), 0.0f32, (-sy).to_f32())
+    let up: math.V3 = math.v3((-sy * sp).to_f32(), cp.to_f32(), (cy * sp).to_f32())
+    (right, up)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_back_to_front(mut order: [SortEntry], n: u64) {
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let key: SortEntry = order[i]
+            let j: u64 = i
+            while j >= gap && order[j - gap].dist_sq < key.dist_sq {
+                order[j] = order[j - gap]
+                j -= gap
+            }
+            order[j] = key
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Packs all visible active particles into `pool.verts` (camera-relative, back-to-front
+/// sorted, zero heap allocations). Returns the total number of emitted quads.
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.build_vfx_batch(
+    mut pool: ParticlePool,
+    atlas: SpriteAtlas,
+    cam: marrow.CameraPose,
+    light_env: LightEnv,
+) -> u64 {
+    if pool.count == 0u64 || atlas.uvs.len() == 0u64 {
+        return 0u64
+    }
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return 0u64
+    }
+    let pt_f32: f32 = if std.f32.is_finite(cam.partial_tick) {
+        math.clamp_f32(cam.partial_tick, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let pt: f64 = pt_f32.to_f64()
+    let yaw: f32 = if std.f32.is_finite(cam.yaw) { cam.yaw } else { 0.0f32 }
+    let pitch: f32 = if std.f32.is_finite(cam.pitch) { cam.pitch } else { 0.0f32 }
+    let (cam_right, cam_up): (math.V3, math.V3) = camera_billboard_basis(yaw, pitch)
+
+    let vis: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pool.count {
+        let p: LeafParticle = pool.slots[i]
+        if p.alive && p.alpha > 0.002f32 && p.quad_size > 0.0f32 {
+            let ix: f64 = p.xo + (p.x - p.xo) * pt - cam.x
+            let iy: f64 = p.yo + (p.y - p.yo) * pt - cam.y
+            let iz: f64 = p.zo + (p.z - p.zo) * pt - cam.z
+            let d2: f64 = ix * ix + iy * iy + iz * iz
+            if std.f64.is_finite(d2) && d2 <= RENDER_MAX_DIST_SQ {
+                pool.order[vis] = SortEntry { idx: i.to_u32(), dist_sq: d2.to_f32() }
+                vis += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if vis == 0u64 {
+        return 0u64
+    }
+    if vis > 1u64 {
+        sort_back_to_front(mut pool.order, vis)
+    }
+
+    let qi: u64 = 0u64
+    while qi < vis {
+        let p: LeafParticle = pool.slots[pool.order[qi].idx.to_u64()]
+        let uv: SpriteUv = atlas.uv_of(p.sprite_slot)
+        let lift: f64 = if p.on_ground { GROUND_RENDER_LIFT } else { 0.0f64 }
+        let cx: f32 = (p.xo + (p.x - p.xo) * pt - cam.x).to_f32()
+        let cy: f32 = (p.yo + (p.y - p.yo) * pt + lift - cam.y).to_f32()
+        let cz: f32 = (p.zo + (p.z - p.zo) * pt - cam.z).to_f32()
+        let s: f32 = p.quad_size
+
+        let (lr, lg, lb): (f32, f32, f32) = compute_world_light_rgb(light_env, p.block_light, p.sky_light)
+        let cr: u8 = to_u8_unorm(p.r * lr)
+        let cg: u8 = to_u8_unorm(p.g * lg)
+        let cb: u8 = to_u8_unorm(p.b * lb)
+        let ca: u8 = to_u8_unorm(p.alpha)
+
+        let roll: f32 = p.o_roll + (p.roll - p.o_roll) * pt_f32
+        let (rx, ux): (math.V3, math.V3) = if roll == 0.0f32 {
+            (math.v3_scale(cam_right, s), math.v3_scale(cam_up, s))
+        } else {
+            let cs: f32 = std.f64.cos(roll.to_f64()).to_f32() * s
+            let sn: f32 = std.f64.sin(roll.to_f64()).to_f32() * s
+            (
+                math.v3_add(math.v3_scale(cam_right, cs), math.v3_scale(cam_up, sn)),
+                math.v3_sub(math.v3_scale(cam_up, cs), math.v3_scale(cam_right, sn)),
+            )
+        }
+
+        let vo: u64 = qi * VFX_QUAD_BYTES
+        write_vfx_vert(mut pool.verts, vo, cx - rx.x - ux.x, cy - rx.y - ux.y, cz - rx.z - ux.z, uv.u0, uv.v1, cr, cg, cb, ca)
+        write_vfx_vert(mut pool.verts, vo + 24u64, cx + rx.x - ux.x, cy + rx.y - ux.y, cz + rx.z - ux.z, uv.u1, uv.v1, cr, cg, cb, ca)
+        write_vfx_vert(mut pool.verts, vo + 48u64, cx + rx.x + ux.x, cy + rx.y + ux.y, cz + rx.z + ux.z, uv.u1, uv.v0, cr, cg, cb, ca)
+        write_vfx_vert(mut pool.verts, vo + 72u64, cx - rx.x + ux.x, cy - rx.y + ux.y, cz - rx.z + ux.z, uv.u0, uv.v0, cr, cg, cb, ca)
+        qi += 1u64
+    }
+    vis
+}
+
+/// Submits `quads` previously packed into `pool.verts` in bounded `<= VFX_CHUNK_QUADS`
+/// `Gpu.vfx_draw` calls (preserving back-to-front order). Returns total quads accepted.
+pub fn ParticlePool.submit_vfx_batches(pool: ParticlePool, tex_id: u32, quads: u64) -> u64 needs { marrow.Gpu } {
+    if tex_id == 0u32 || quads == 0u64 {
+        return 0u64
+    }
+    let v_all: [u8] = pool.verts.view_of()
+    let i_all: [u32] = pool.chunk_indices.view_of()
+    let sent: u64 = 0u64
+    let off: u64 = 0u64
+    while off < quads {
+        let rem: u64 = quads - off
+        let take: u64 = if rem > VFX_CHUNK_QUADS { VFX_CHUNK_QUADS } else { rem }
+        let vs: u64 = off * VFX_QUAD_BYTES
+        let ve: u64 = (off + take) * VFX_QUAD_BYTES
+        if marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tex_id, v_all[vs..ve], i_all[0u64..(take * 6u64)]) {
+            sent += take
+        }
+        off += take
+    }
+    sent
+}

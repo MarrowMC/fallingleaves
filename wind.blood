@@ -1,0 +1,225 @@
+namespace fallingleaves
+
+// Exact zero-allocation port of `randommcsomethin.fallingleaves.util.Wind` (v2.0.9).
+//
+// Evolves horizontal wind velocity `(wind_x, wind_z)` in blocks/tick using:
+//   - `velocity_noise`: 2 s (40 ticks) smoothstep over `WindState`'s `TriangularDistribution`
+//   - `direction_trend_noise`: 30 min (36,000 ticks) linear drift over `[0, TAU)`
+//   - `direction_noise`: 10 s (200 ticks) smoothstep jitter over `[-TAU/8, +TAU/8]`
+//   - Weather-driven `CALM` / `WINDY` / `STORMY` state changes every 6 min (7,200 ticks)
+//     or immediately when `is_raining` or `is_thundering` changes.
+//   - `windEnabled == false` or `windlessDimensions` overrides state to `CALM` and restores
+//     `original_state` once wind is active again.
+
+/// `velocityNoise` interval in ticks (`2 * 20 = 40`).
+pub const WIND_VELOCITY_INTERVAL: i32 = 40i32
+/// `directionTrendNoise` interval in ticks (`30 * 60 * 20 = 36_000`).
+pub const WIND_DIR_TREND_INTERVAL: i32 = 36_000i32
+/// `directionNoise` interval in ticks (`10 * 20 = 200`).
+pub const WIND_DIR_JITTER_INTERVAL: i32 = 200i32
+/// Wind state duration in ticks (`6 * 60 * 20 = 7_200`).
+pub const WIND_STATE_DURATION_TICKS: i32 = 7_200i32
+
+/// Wind intensity regime matching upstream `Wind.State`.
+@derive(Copy, Eq)
+pub enum WindState {
+    /// `TriangularDistribution(min=0.05, max=0.2, mode=0.05)`.
+    Calm
+    /// `TriangularDistribution(min=0.05, max=0.7, mode=0.3)`.
+    Windy
+    /// `TriangularDistribution(min=0.05, max=1.1, mode=0.6)`.
+    Stormy
+}
+
+/// Returns the display name of `s`.
+@budget(max_heap_allocs: 0)
+pub fn wind_state_name(s: WindState) -> str {
+    match s {
+        .Calm => "CALM",
+        .Windy => "WINDY",
+        .Stormy => "STORMY",
+    }
+}
+
+/// Returns the exact upstream `TriangularDistribution` for `s`.
+@budget(max_heap_allocs: 0)
+pub fn wind_state_distribution(s: WindState) -> TriangularDistribution {
+    match s {
+        .Calm => TriangularDistribution.new(0.05f32, 0.2f32, 0.05f32),
+        .Windy => TriangularDistribution.new(0.05f32, 0.7f32, 0.3f32),
+        .Stormy => TriangularDistribution.new(0.05f32, 1.1f32, 0.6f32),
+    }
+}
+
+/// Mutable wind simulation state (replaces upstream's static `Wind` fields).
+@derive(Copy, Eq)
+pub struct Wind {
+    /// Dedicated PRNG matching upstream `Wind.rng`.
+    pub rng: JavaRandom
+    /// Current horizontal wind velocity along X (blocks/tick).
+    pub wind_x: f32
+    /// Current horizontal wind velocity along Z (blocks/tick).
+    pub wind_z: f32
+    /// Smoothed wind speed channel (40-tick interval).
+    pub velocity_noise: SmoothNoise
+    /// Slow linear wind direction trend channel (36,000-tick interval).
+    pub direction_trend_noise: SmoothNoise
+    /// Smoothed wind direction jitter channel (200-tick interval).
+    pub direction_noise: SmoothNoise
+    /// Previous tick's `is_raining` flag.
+    pub was_raining: bool
+    /// Previous tick's `is_thundering` flag.
+    pub was_thundering: bool
+    /// Active `WindState`.
+    pub state: WindState
+    /// Saved `WindState` while overridden to `Calm` by `!wind_enabled` or a windless dimension.
+    pub original_state: Option<WindState>
+    /// Remaining ticks until the next scheduled `WindState` roll.
+    pub state_duration: i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sample_dir_jitter(mut rng: JavaRandom) -> f32 {
+    (2.0f32 * rng.next_float() - 1.0f32) * TAU_F32 / 8.0f32
+}
+
+/// Creates and initializes a `Wind` instance from `seed`.
+@budget(max_heap_allocs: 0)
+pub fn Wind.from_seed(seed: u64) -> Wind {
+    let rng: JavaRandom = JavaRandom.from_seed(seed)
+    let calm_dist: TriangularDistribution = wind_state_distribution(.Calm)
+    let v_right: f32 = calm_dist.sample(mut rng)
+    let dt_init: f32 = rng.next_float() * TAU_F32
+    let dt_right: f32 = rng.next_float() * TAU_F32
+    let dj_right: f32 = sample_dir_jitter(mut rng)
+    Wind {
+        rng: rng
+        wind_x: 0.0f32
+        wind_z: 0.0f32
+        velocity_noise: SmoothNoise.new(WIND_VELOCITY_INTERVAL, 0.0f32, v_right)
+        direction_trend_noise: SmoothNoise.new(WIND_DIR_TREND_INTERVAL, dt_init, dt_right)
+        direction_noise: SmoothNoise.new(WIND_DIR_JITTER_INTERVAL, 0.0f32, dj_right)
+        was_raining: false
+        was_thundering: false
+        state: .Calm
+        original_state: .None
+        state_duration: 0i32
+    }
+}
+
+/// Resets `w` in place (called on `Minecraft.setLevel` and config save, matching `Wind.init()`).
+@budget(max_heap_allocs: 0)
+pub fn Wind.reset(mut w: Wind) {
+    w.was_raining = false
+    w.was_thundering = false
+    w.state = .Calm
+    w.original_state = .None
+    w.state_duration = 0i32
+    w.wind_x = 0.0f32
+    w.wind_z = 0.0f32
+
+    let calm_dist: TriangularDistribution = wind_state_distribution(.Calm)
+    let v_right: f32 = calm_dist.sample(mut w.rng)
+    let dt_init: f32 = w.rng.next_float() * TAU_F32
+    let dt_right: f32 = w.rng.next_float() * TAU_F32
+    let dj_right: f32 = sample_dir_jitter(mut w.rng)
+
+    w.velocity_noise = SmoothNoise.new(WIND_VELOCITY_INTERVAL, 0.0f32, v_right)
+    w.direction_trend_noise = SmoothNoise.new(WIND_DIR_TREND_INTERVAL, dt_init, dt_right)
+    w.direction_noise = SmoothNoise.new(WIND_DIR_JITTER_INTERVAL, 0.0f32, dj_right)
+}
+
+/// Updates `w.state` for one tick (matches upstream `Wind.tickState`).
+@budget(max_heap_allocs: 0)
+pub fn Wind.tick_state(
+    mut w: Wind,
+    wind_enabled: bool,
+    in_windless_dim: bool,
+    is_raining: bool,
+    is_thundering: bool,
+) {
+    if w.state_duration > -1_000_000i32 {
+        w.state_duration -= 1i32
+    }
+
+    if !wind_enabled || in_windless_dim {
+        // Override state to calm while wind is disabled or in a windless dimension.
+        if w.original_state.is_none() {
+            w.original_state = .Some(w.state)
+        }
+        w.state = .Calm
+        return
+    }
+
+    // Restore overridden state when leaving a windless dimension or re-enabling wind.
+    if w.original_state is .Some(prev) {
+        w.state = prev
+        w.original_state = .None
+    }
+
+    let weather_changed: bool = w.was_raining != is_raining || w.was_thundering != is_thundering
+    if weather_changed || w.state_duration <= 0i32 {
+        if is_thundering {
+            w.state = .Stormy
+        } else {
+            // Windy/stormy when raining, calm/windy otherwise.
+            let idx: i32 = w.rng.next_int(2i32)
+            if is_raining {
+                w.state = if idx == 0i32 { .Windy } else { .Stormy }
+            } else {
+                w.state = if idx == 0i32 { .Calm } else { .Windy }
+            }
+        }
+        w.state_duration = WIND_STATE_DURATION_TICKS
+    }
+
+    w.was_raining = is_raining
+    w.was_thundering = is_thundering
+}
+
+/// Advances the wind model by one 20 Hz client tick (matches upstream `Wind.tick`).
+@budget(max_heap_allocs: 0)
+pub fn Wind.tick(
+    mut w: Wind,
+    wind_enabled: bool,
+    in_windless_dim: bool,
+    is_raining: bool,
+    is_thundering: bool,
+) {
+    w.tick_state(wind_enabled, in_windless_dim, is_raining, is_thundering)
+
+    if w.velocity_noise.step() {
+        let dist: TriangularDistribution = wind_state_distribution(w.state)
+        let next_v: f32 = dist.sample(mut w.rng)
+        w.velocity_noise.push_next(next_v)
+    }
+    if w.direction_trend_noise.step() {
+        let next_dt: f32 = w.rng.next_float() * TAU_F32
+        w.direction_trend_noise.push_next(next_dt)
+    }
+    if w.direction_noise.step() {
+        let next_dj: f32 = sample_dir_jitter(mut w.rng)
+        w.direction_noise.push_next(next_dj)
+    }
+
+    let strength: f32 = w.velocity_noise.get_noise()
+    let direction: f64 = (w.direction_trend_noise.get_lerp() + w.direction_noise.get_noise()).to_f64()
+    w.wind_x = strength * std.f64.cos(direction).to_f32()
+    w.wind_z = strength * std.f64.sin(direction).to_f32()
+}
+
+/// Returns `true` when `dim_hash` matches any entry in `windless_hashes`.
+@budget(max_heap_allocs: 0)
+pub fn is_windless_dim_hash(windless_hashes: [u64], dim_hash: u64) -> bool {
+    if dim_hash == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < windless_hashes.len() {
+        if windless_hashes[i] == dim_hash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

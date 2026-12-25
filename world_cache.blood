@@ -1,0 +1,1064 @@
+namespace fallingleaves
+
+// Bounded, direct-mapped client caches over `marrow.WorldRead` and `marrow.Data`:
+//   - `BlockStateCache`: static `BlockFacts`, leaf/spawner/persistent/decaying/fluid/snow
+//     classification, and inline single-box collision AABB (1024 slots).
+//   - `AppearanceCache`: `WorldRead.block_appearance` (`MBA1`) cache invalidated whenever
+//     `WorldRead.appearance_epoch()` changes (matches upstream `TextureCache`).
+//   - `BiomeCache`: `WorldRead.biome_tints` (`MBT1`) + `VillagerType.SNOW` lookup loaded from
+//     `Data.registry_ids("minecraft:worldgen/biome")`.
+//   - Exact `FlowingFluid.getHeight` / `getFlow`, swept `0.2x0.2x0.2` AABB collision
+//     (`Entity.collideBoundingBox`), `hasRoomForLeafParticle`, and `#minecraft:leaves`
+//     auto-discovery (`sync_registered_leaves`).
+
+/// Direct-mapped `BlockStateCache` slot count (power of two).
+pub const BLOCK_CACHE_SLOTS: u64 = 1024u64
+/// Direct-mapped `AppearanceCache` slot count (power of two).
+pub const APPEAR_CACHE_SLOTS: u64 = 512u64
+/// Direct-mapped `BiomeCache` tint slot count (power of two).
+pub const BIOME_CACHE_SLOTS: u64 = 256u64
+/// Sentinel `settings_idx` meaning the block has no `LeafSettingsEntry`.
+pub const NO_SETTINGS_IDX: u32 = 0xFFFF_FFFFu32
+/// Maximum registry-listing bytes accepted for `minecraft:block` / `minecraft:worldgen/biome`.
+pub const MAX_REGISTRY_BYTES: u64 = 1_048_576u64
+
+/// `BlockCacheEntry.flags`: block is a leaf (`LeavesBlock` or `#minecraft:leaves`).
+pub const BC_IS_LEAF: u16 = 1u16 << 0u16
+/// `BlockCacheEntry.flags`: block is a vanilla `FallingParticlesLeavesBlock`.
+pub const BC_IS_FALLING_LEAF_BLK: u16 = 1u16 << 1u16
+/// `BlockCacheEntry.flags`: `persistent=true` (player-placed leaf).
+pub const BC_PERSISTENT: u16 = 1u16 << 2u16
+/// `BlockCacheEntry.flags`: decaying leaf (`distance=7 && !persistent`, `isRandomlyTicking`).
+pub const BC_DECAYING: u16 = 1u16 << 3u16
+/// `BlockCacheEntry.flags`: matches a configured `leafSpawners` entry (ID + properties).
+pub const BC_MATCHES_SPAWNER: u16 = 1u16 << 4u16
+/// `BlockCacheEntry.flags`: `BlockState.canOcclude()` (`BLOCK_OCCLUDES`).
+pub const BC_OCCLUDES: u16 = 1u16 << 5u16
+/// `BlockCacheEntry.flags`: contains water (`BLOCK_FLUID_WATER`).
+pub const BC_WATER: u16 = 1u16 << 6u16
+/// `BlockCacheEntry.flags`: contains lava (`BLOCK_FLUID_LAVA`).
+pub const BC_LAVA: u16 = 1u16 << 7u16
+/// `BlockCacheEntry.flags`: fluid is a source block (`BLOCK_FLUID_SOURCE`).
+pub const BC_FLUID_SOURCE: u16 = 1u16 << 8u16
+/// `BlockCacheEntry.flags`: fluid is falling (`LiquidBlock` `level >= 8`).
+pub const BC_FLUID_FALLING: u16 = 1u16 << 9u16
+/// `BlockCacheEntry.flags`: in `#minecraft:blocks_fluid_flow`.
+pub const BC_BLOCKS_FLUID_FLOW: u16 = 1u16 << 10u16
+/// `BlockCacheEntry.flags`: `SnowLayerBlock`, `Blocks.SNOW_BLOCK`, or `PowderSnowBlock`.
+pub const BC_SNOW_TOP: u16 = 1u16 << 11u16
+/// `BlockCacheEntry.flags`: block belongs to `byg` namespace (prefers overlay quad tint).
+pub const BC_IS_BYG: u16 = 1u16 << 12u16
+/// `BlockCacheEntry.flags`: contains any non-empty fluid (`BLOCK_FLUID_ANY`).
+pub const BC_FLUID_ANY: u16 = 1u16 << 13u16
+
+/// Cached classification and collision summary for one numeric `block_state_id`.
+@derive(Copy, Eq)
+pub struct BlockCacheEntry {
+    /// Generation tag (`0` = empty).
+    pub gen: u32
+    /// Numeric `block_state_id`.
+    pub state_id: u32
+    /// `xxh64("ns:path", 0)` of the owning block (`0` for air/unknown).
+    pub block_hash: u64
+    /// Index into `Config.leaf_settings`, or `NO_SETTINGS_IDX`.
+    pub settings_idx: u32
+    /// Bitmask of `BC_*` flags.
+    pub flags: u16
+    /// Fluid amount `0..=8` (`8` for source/falling/waterlogged, `8 - level` for flowing `1..=7`).
+    pub fluid_amount: u8
+    /// Reserved padding byte.
+    pub pad: u8
+    /// First collision box index in `WorldRead.block_boxes`.
+    pub first_box: u32
+    /// Number of collision boxes (`0` = no collision).
+    pub box_count: u32
+    /// Inline collision box `[min_x, min_y, min_z, max_x, max_y, max_z]` when `box_count == 1`.
+    pub box0: [f32; 6]
+}
+
+/// Returns an empty (air) `BlockCacheEntry`.
+@budget(max_heap_allocs: 0)
+pub fn block_cache_entry_empty() -> BlockCacheEntry {
+    BlockCacheEntry {
+        gen: 0u32
+        state_id: 0u32
+        block_hash: 0u64
+        settings_idx: NO_SETTINGS_IDX
+        flags: 0u16
+        fluid_amount: 0u8
+        pad: 0u8
+        first_box: 0u32
+        box_count: 0u32
+        box0: [0.0f32; 6]
+    }
+}
+
+/// Bounded direct-mapped cache of `BlockCacheEntry` records.
+pub struct BlockStateCache {
+    /// Current valid generation (`>= 1`).
+    pub gen: u32
+    /// Fixed-size slot array (`BLOCK_CACHE_SLOTS`).
+    pub slots: Vec<BlockCacheEntry>
+}
+
+/// Allocates an empty `BlockStateCache`.
+pub fn BlockStateCache.new() -> BlockStateCache {
+    BlockStateCache {
+        gen: 1u32
+        slots: Vec.filled<BlockCacheEntry>(BLOCK_CACHE_SLOTS, block_cache_entry_empty())
+    }
+}
+
+/// Invalidates all entries in O(1) without allocating (wraps cleanly on overflow).
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.invalidate(mut c: BlockStateCache) {
+    if c.gen >= 0xFFFF_FFFEu32 {
+        let i: u64 = 0u64
+        while i < c.slots.len() {
+            c.slots[i].gen = 0u32
+            i += 1u64
+        }
+        c.gen = 1u32
+    } else {
+        c.gen += 1u32
+    }
+}
+
+/// Cached `BlockAppearance` record.
+@derive(Copy, Eq)
+pub struct AppearCacheEntry {
+    /// Generation tag (`0` = empty).
+    pub gen: u32
+    /// Numeric `block_state_id`.
+    pub state_id: u32
+    /// Baked `marrow.BlockAppearance`.
+    pub app: marrow.BlockAppearance
+}
+
+/// Bounded direct-mapped cache of `WorldRead.block_appearance` (upstream `TextureCache`).
+pub struct AppearanceCache {
+    /// Last observed `WorldRead.appearance_epoch()`.
+    pub epoch: u64
+    /// Current valid generation.
+    pub gen: u32
+    /// Fixed-size slot array (`APPEAR_CACHE_SLOTS`).
+    pub slots: Vec<AppearCacheEntry>
+}
+
+/// Allocates an empty `AppearanceCache`.
+pub fn AppearanceCache.new() -> AppearanceCache {
+    let empty: AppearCacheEntry = AppearCacheEntry { gen: 0u32, state_id: 0u32, app: marrow.block_appearance_empty() }
+    AppearanceCache {
+        epoch: 0u64
+        gen: 1u32
+        slots: Vec.filled<AppearCacheEntry>(APPEAR_CACHE_SLOTS, empty)
+    }
+}
+
+/// Invalidates all cached `BlockAppearance` entries in O(1).
+@budget(max_heap_allocs: 0)
+pub fn AppearanceCache.invalidate(mut c: AppearanceCache) {
+    if c.gen >= 0xFFFF_FFFEu32 {
+        let i: u64 = 0u64
+        while i < c.slots.len() {
+            c.slots[i].gen = 0u32
+            i += 1u64
+        }
+        c.gen = 1u32
+    } else {
+        c.gen += 1u32
+    }
+}
+
+/// Cached `BiomeTint` record.
+@derive(Copy, Eq)
+pub struct BiomeTintSlot {
+    /// Generation tag (`0` = empty).
+    pub gen: u32
+    /// Numeric biome registry ID.
+    pub biome_id: u32
+    /// Baked `marrow.BiomeTint`.
+    pub tint: marrow.BiomeTint
+}
+
+/// Cache of `BiomeTint` records and `VillagerType.SNOW` membership indexed by `biome_id`.
+pub struct BiomeCache {
+    /// Current valid generation for `tints`.
+    pub gen: u32
+    /// Direct-mapped `BiomeTint` slots.
+    pub tints: Vec<BiomeTintSlot>
+    /// `snowy[biome_id] == true` when `VillagerType.byBiome == SNOW`.
+    pub snowy: Vec<bool>
+    /// `true` once `Data.registry_ids("minecraft:worldgen/biome")` has been loaded for this world.
+    pub registry_loaded: bool
+}
+
+/// Allocates an empty `BiomeCache`.
+pub fn BiomeCache.new() -> BiomeCache {
+    let empty: BiomeTintSlot = BiomeTintSlot { gen: 0u32, biome_id: 0u32, tint: marrow.biome_tint_empty() }
+    BiomeCache {
+        gen: 1u32
+        tints: Vec.filled<BiomeTintSlot>(BIOME_CACHE_SLOTS, empty)
+        snowy: Vec.new<bool>()
+        registry_loaded: false
+    }
+}
+
+/// Invalidates cached biome tints and clears the `VillagerType.SNOW` table.
+pub fn BiomeCache.reset(mut c: BiomeCache) {
+    c.invalidate_tints()
+    c.snowy.clear()
+    c.registry_loaded = false
+}
+
+/// Invalidates cached `BiomeTint` records in O(1) (e.g. on resource reload).
+@budget(max_heap_allocs: 0)
+pub fn BiomeCache.invalidate_tints(mut c: BiomeCache) {
+    if c.gen >= 0xFFFF_FFFEu32 {
+        let i: u64 = 0u64
+        while i < c.tints.len() {
+            c.tints[i].gen = 0u32
+            i += 1u64
+        }
+        c.gen = 1u32
+    } else {
+        c.gen += 1u32
+    }
+}
+
+/// Returns `true` when `biome_id` is a `VillagerType.SNOW` biome.
+@budget(max_heap_allocs: 0)
+pub fn BiomeCache.is_snowy(c: BiomeCache, biome_id: u32) -> bool {
+    let idx: u64 = biome_id.to_u64()
+    if idx < c.snowy.len() { c.snowy[idx] } else { false }
+}
+
+/// Loads `minecraft:worldgen/biome` IDs in registry order to populate `snowy`.
+pub fn BiomeCache.sync_registry(mut c: BiomeCache, kh: KnownHashes) -> bool needs { marrow.Data } {
+    let .Some(ids) = read_registry_id_lines(kh.reg_biome) else {
+        return false
+    }
+    if ids.len() == 0u64 {
+        return false
+    }
+    c.snowy.clear()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        c.snowy.push(is_snowy_villager_biome(ids[i]))
+        i += 1u64
+    }
+    c.registry_loaded = true
+    true
+}
+
+/// Looks up `BiomeTint` for `biome_id`, querying `WorldRead.biome_tints` on cache miss.
+pub fn lookup_biome_tint(mut c: BiomeCache, biome_id: u32) -> marrow.BiomeTint needs { marrow.WorldRead } {
+    let slot: u64 = (biome_id.to_u64()) & (BIOME_CACHE_SLOTS - 1u64)
+    if c.tints[slot].gen == c.gen && c.tints[slot].biome_id == biome_id {
+        return c.tints[slot].tint
+    }
+    let req: [u32; 1] = [biome_id]
+    let out: [marrow.BiomeTint; 1] = [marrow.biome_tint_empty()]
+    let got: u32 = marrow.WorldRead.biome_tints(req, mut out)
+    let t: marrow.BiomeTint = if got == 1u32 { out[0u64] } else { marrow.biome_tint_empty() }
+    c.tints[slot] = BiomeTintSlot { gen: c.gen, biome_id: biome_id, tint: t }
+    t
+}
+
+/// Looks up `BlockAppearance` for `state_id`, querying `WorldRead.block_appearance` on cache miss.
+@overflow(wrap)
+pub fn lookup_block_appearance(mut c: AppearanceCache, state_id: u32) -> marrow.BlockAppearance needs { marrow.WorldRead } {
+    let slot: u64 = ((state_id * 2_654_435_761u32) >> 23u32).to_u64() & (APPEAR_CACHE_SLOTS - 1u64)
+    if c.slots[slot].gen == c.gen && c.slots[slot].state_id == state_id {
+        return c.slots[slot].app
+    }
+    let req: [u32; 1] = [state_id]
+    let out: [marrow.BlockAppearance; 1] = [marrow.block_appearance_empty()]
+    let got: u32 = marrow.WorldRead.block_appearance(req, mut out)
+    let a: marrow.BlockAppearance = if got == 1u32 { out[0u64] } else { marrow.block_appearance_empty() }
+    c.slots[slot] = AppearCacheEntry { gen: c.gen, state_id: state_id, app: a }
+    a
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pick_biome_rgb(kind: u8, tint: marrow.BiomeTint) -> u32 {
+    if kind == marrow.TINT_GRASS {
+        tint.grass_rgb
+    } else if kind == marrow.TINT_FOLIAGE {
+        tint.foliage_rgb
+    } else if kind == marrow.TINT_DRY_FOLIAGE {
+        tint.dry_foliage_rgb
+    } else if kind == marrow.TINT_WATER {
+        tint.water_rgb
+    } else {
+        0x00FF_FFFFu32
+    }
+}
+
+/// Computes normalized sRGB `(r, g, b)` in `[0.0, 1.0]` for a falling leaf from the
+/// live-baked `BlockAppearance` (`APPEARANCE_FACE_DOWN`, falling back to the first
+/// non-empty face) and `BiomeTint` (zero hardcoded fake greens!).
+///
+/// Matches upstream `LeafUtil.getBlockTextureColor`:
+///   - Constant tints (spruce, birch) and untinted leaves (cherry, pale oak, azalea,
+///     poplar, wool, resource packs) are already baked into `face_rgba[f]`.
+///   - Biome-tinted leaves (oak, jungle, acacia, dark oak, mangrove, modded foliage)
+///     multiply `face_tint_rgba[f]` by `BiomeTint.{foliage,grass,dry_foliage,water}_rgb`.
+///   - When both base and tinted overlay exist, `is_byg` prefers the tinted overlay
+///     (matching upstream's `byg` last-quad rule); otherwise composites `overlay OVER base`.
+///   - Returns upstream's diagnostic deep pink `(1.0, 0.1, 0.6)` only if a block has
+///     zero baked appearance on all 6 faces (e.g. before `MBA1` finishes baking).
+@budget(max_heap_allocs: 0)
+pub fn resolve_leaf_color(app: marrow.BlockAppearance, tint: marrow.BiomeTint, is_byg: bool) -> (f32, f32, f32) {
+    let f: u64 = marrow.APPEARANCE_FACE_DOWN
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < marrow.APPEARANCE_FACE_COUNT {
+        let ba: u32 = app.face_rgba[i] & 0xFFu32
+        let ta: u32 = app.face_tint_rgba[i] & 0xFFu32
+        if ba > 0u32 || ta > 0u32 {
+            f = i
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        return (1.0f32, 0.1f32, 0.6f32)
+    }
+
+    let base_rgba: u32 = app.face_rgba[f]
+    let tint_rgba: u32 = app.face_tint_rgba[f]
+    let tk: u8 = app.face_tint_kind[f]
+    let ba: f32 = (base_rgba & 0xFFu32).to_f32() / 255.0f32
+    let ta: f32 = (tint_rgba & 0xFFu32).to_f32() / 255.0f32
+
+    let br: f32 = ((base_rgba >> 24u32) & 0xFFu32).to_f32() / 255.0f32
+    let bg: f32 = ((base_rgba >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+    let bb: f32 = ((base_rgba >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+
+    let has_tint: bool = tk != marrow.TINT_NONE && ta > 0.0f32
+    if !has_tint {
+        return (br, bg, bb)
+    }
+
+    let raw_rgb: u32 = pick_biome_rgb(tk, tint)
+    let mul_rgb: u32 = if raw_rgb == 0u32 && tint == marrow.biome_tint_empty() { 0x00FF_FFFFu32 } else { raw_rgb }
+    let mr: f32 = ((mul_rgb >> 16u32) & 0xFFu32).to_f32() / 255.0f32
+    let mg: f32 = ((mul_rgb >> 8u32) & 0xFFu32).to_f32() / 255.0f32
+    let mb: f32 = (mul_rgb & 0xFFu32).to_f32() / 255.0f32
+
+    let tr: f32 = (((tint_rgba >> 24u32) & 0xFFu32).to_f32() / 255.0f32) * mr
+    let tg: f32 = (((tint_rgba >> 16u32) & 0xFFu32).to_f32() / 255.0f32) * mg
+    let tb: f32 = (((tint_rgba >> 8u32) & 0xFFu32).to_f32() / 255.0f32) * mb
+
+    if ba <= 0.0f32 || is_byg {
+        return (tr, tg, tb)
+    }
+    // Porter-Duff `overlay OVER base`, returning unpremultiplied RGB.
+    let out_a: f32 = ta + ba * (1.0f32 - ta)
+    if out_a <= 0.0001f32 {
+        return (tr, tg, tb)
+    }
+    let inv: f32 = 1.0f32 / out_a
+    (
+        math.clamp_f32((tr * ta + br * ba * (1.0f32 - ta)) * inv, 0.0f32, 1.0f32),
+        math.clamp_f32((tg * ta + bg * ba * (1.0f32 - ta)) * inv, 0.0f32, 1.0f32),
+        math.clamp_f32((tb * ta + bb * ba * (1.0f32 - ta)) * inv, 0.0f32, 1.0f32),
+    )
+}
+
+/// Returns `true` when `state_name` (`"ns:path[k=v,...]"`) contains property `key` with
+/// a value equal to `val` (or when `key` is absent, matching upstream `BlockMixin`
+/// `if (!state.hasProperty(property)) continue`).
+@budget(max_heap_allocs: 0)
+pub fn state_props_match_or_absent(props_str: str, key: str, val: str) -> bool {
+    let n: u64 = props_str.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ks: u64 = i
+        while i < n && props_str.byte(i) != '=' && props_str.byte(i) != ',' { i += 1u64 }
+        if i >= n || props_str.byte(i) != '=' {
+            i += 1u64
+            continue
+        }
+        let ke: u64 = i
+        i += 1u64
+        let vs: u64 = i
+        while i < n && props_str.byte(i) != ',' { i += 1u64 }
+        let ve: u64 = i
+        if (ke - ks) == key.len() && sub_eq(props_str, ks, key) {
+            return (ve - vs) == val.len() && sub_eq(props_str, vs, val)
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` when `props_str` (`"k=v,k2=v2"`) explicitly contains `key=val`.
+@budget(max_heap_allocs: 0)
+pub fn state_props_has_exact(props_str: str, key: str, val: str) -> bool {
+    let n: u64 = props_str.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ks: u64 = i
+        while i < n && props_str.byte(i) != '=' && props_str.byte(i) != ',' { i += 1u64 }
+        if i >= n || props_str.byte(i) != '=' {
+            i += 1u64
+            continue
+        }
+        let ke: u64 = i
+        i += 1u64
+        let vs: u64 = i
+        while i < n && props_str.byte(i) != ',' { i += 1u64 }
+        let ve: u64 = i
+        if (ke - ks) == key.len() && sub_eq(props_str, ks, key) {
+            return (ve - vs) == val.len() && sub_eq(props_str, vs, val)
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Extracts an unsigned integer property (like `level` or `distance`) from `props_str`, or `-1`.
+@budget(max_heap_allocs: 0)
+pub fn state_props_get_uint(props_str: str, key: str) -> i32 {
+    let n: u64 = props_str.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ks: u64 = i
+        while i < n && props_str.byte(i) != '=' && props_str.byte(i) != ',' { i += 1u64 }
+        if i >= n || props_str.byte(i) != '=' {
+            i += 1u64
+            continue
+        }
+        let ke: u64 = i
+        i += 1u64
+        let vs: u64 = i
+        while i < n && props_str.byte(i) != ',' { i += 1u64 }
+        let ve: u64 = i
+        if (ke - ks) == key.len() && sub_eq(props_str, ks, key) {
+            if ve == vs || (ve - vs) > 4u64 { return -1i32 }
+            let acc: i32 = 0i32
+            let k: u64 = vs
+            while k < ve {
+                let b: u8 = props_str.byte(k)
+                if b < '0' || b > '9' { return -1i32 }
+                acc = acc * 10i32 + (b - '0').to_i32()
+                k += 1u64
+            }
+            return acc
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sub_eq(s: str, off: u64, lit: str) -> bool {
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if s.byte(off + i) != lit.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn matches_any_spawner(spawners: [LeafSpawnerSpec], block_hash: u64, props_str: str) -> bool {
+    let i: u64 = 0u64
+    while i < spawners.len() {
+        if spawners[i].block_hash == block_hash {
+            let ok: bool = true
+            let j: u64 = 0u64
+            while j < spawners[i].props.len() {
+                if !state_props_match_or_absent(props_str, spawners[i].props[j].key, spawners[i].props[j].value) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Classifies `state_id` using `cache` (querying `WorldRead`/`Data` only on cache miss).
+@overflow(wrap)
+pub fn classify_block_state(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    state_id: u32,
+) -> BlockCacheEntry needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return block_cache_entry_empty()
+    }
+    let slot: u64 = ((state_id * 2_654_435_761u32) >> 22u32).to_u64() & (BLOCK_CACHE_SLOTS - 1u64)
+    if cache.slots[slot].gen == cache.gen && cache.slots[slot].state_id == state_id {
+        return cache.slots[slot]
+    }
+
+    let req: [u32; 1] = [state_id]
+    let fout: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let fgot: u32 = marrow.WorldRead.block_facts(req, mut fout)
+    let facts: marrow.BlockFacts = if fgot == 1u32 { fout[0u64] } else { marrow.block_facts_empty() }
+
+    let flags: u16 = 0u16
+    if (facts.flags & marrow.BLOCK_OCCLUDES) != 0u32 { flags = flags | BC_OCCLUDES }
+    if (facts.flags & marrow.BLOCK_FLUID_WATER) != 0u32 { flags = flags | BC_WATER }
+    if (facts.flags & marrow.BLOCK_FLUID_LAVA) != 0u32 { flags = flags | BC_LAVA }
+    if (facts.flags & marrow.BLOCK_FLUID_SOURCE) != 0u32 { flags = flags | BC_FLUID_SOURCE }
+    if (facts.flags & marrow.BLOCK_FLUID_ANY) != 0u32 { flags = flags | BC_FLUID_ANY }
+
+    let box0: [f32; 6] = [0.0f32; 6]
+    if facts.box_count == 1u32 {
+        let _bg: u32 = marrow.WorldRead.block_boxes(facts.first_box, mut box0)
+    }
+
+    let nbuf: [u8; 256] = [0u8; 256]
+    let nlen: i64 = marrow.WorldRead.block_state_name(state_id, mut nbuf)
+    let block_hash: u64 = 0u64
+    let settings_idx: u32 = NO_SETTINGS_IDX
+    let fluid_amount: u8 = 0u8
+
+    if nlen > 0i64 && nlen <= 256i64 {
+        let full_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(nbuf[0u64..nlen.to_u64()])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if full_opt is .Some(full) {
+            let br_opt: Option<u64> = try { .Some(full.find("[")?) } catch { NotFound { .. } => .None }
+            let (bid, props): (str, str) = if br_opt is .Some(br) {
+                let pe: u64 = if full.ends_with("]") && full.len() > br + 1u64 { full.len() - 1u64 } else { full.len() }
+                (full[0u64..br].clone(), full[(br + 1u64)..pe].clone())
+            } else {
+                (full.clone(), "")
+            }
+            block_hash = prim.id_hash_full(bid)
+            if bid.starts_with("byg:") {
+                flags = flags | BC_IS_BYG
+            }
+
+            let is_leaf: bool = is_vanilla_leaf_id(bid)
+                || (tags_ready && marrow.Data.tag_has(kh.tag_leaves, resource.key_from_bits(block_hash)))
+            if is_leaf {
+                flags = flags | BC_IS_LEAF
+                if is_vanilla_falling_particles_leaf(bid) {
+                    flags = flags | BC_IS_FALLING_LEAF_BLK
+                }
+            }
+            if state_props_has_exact(props, "persistent", "true") {
+                flags = flags | BC_PERSISTENT
+            }
+            if is_leaf && (flags & BC_PERSISTENT) == 0u16 {
+                let dist: i32 = state_props_get_uint(props, "distance")
+                if dist == LEAF_DECAY_DISTANCE {
+                    flags = flags | BC_DECAYING
+                }
+            }
+            if spawners.len() > 0u64 && matches_any_spawner(spawners, block_hash, props) {
+                flags = flags | BC_MATCHES_SPAWNER
+            }
+            if block_hash == kh.blk_snow || block_hash == kh.blk_snow_block || block_hash == kh.blk_powder_snow {
+                flags = flags | BC_SNOW_TOP
+            }
+            if tags_ready && marrow.Data.tag_has(kh.tag_blocks_fluid_flow, resource.key_from_bits(block_hash)) {
+                flags = flags | BC_BLOCKS_FLUID_FLOW
+            } else if !tags_ready && (flags & BC_OCCLUDES) != 0u16 {
+                flags = flags | BC_BLOCKS_FLUID_FLOW
+            }
+
+            if (flags & (BC_WATER | BC_LAVA | BC_FLUID_ANY)) != 0u16 {
+                if (flags & BC_FLUID_SOURCE) != 0u16 {
+                    fluid_amount = 8u8
+                } else {
+                    let lvl: i32 = state_props_get_uint(props, "level")
+                    if lvl == 0i32 {
+                        fluid_amount = 8u8
+                        flags = flags | BC_FLUID_SOURCE
+                    } else if lvl >= 1i32 && lvl <= 7i32 {
+                        fluid_amount = (8i32 - lvl).to_u8()
+                    } else if lvl >= 8i32 {
+                        fluid_amount = 8u8
+                        flags = flags | BC_FLUID_FALLING
+                    } else {
+                        // Waterlogged block without a `level` property holds a full source fluid.
+                        fluid_amount = 8u8
+                        flags = flags | BC_FLUID_SOURCE
+                    }
+                }
+            }
+
+            let si: u64 = cfg.find_leaf_index(block_hash)
+            if si < cfg.leaf_settings.len() {
+                settings_idx = si.to_u32()
+            }
+        }
+    } else if (flags & (BC_WATER | BC_LAVA)) != 0u16 {
+        fluid_amount = 8u8
+    }
+
+    let entry: BlockCacheEntry = BlockCacheEntry {
+        gen: cache.gen
+        state_id: state_id
+        block_hash: block_hash
+        settings_idx: settings_idx
+        flags: flags
+        fluid_amount: fluid_amount
+        pad: 0u8
+        first_box: facts.first_box
+        box_count: facts.box_count
+        box0: box0
+    }
+    cache.slots[slot] = entry
+    entry
+}
+
+/// Computes `FlowingFluid.getOwnHeight` (`amount / 9.0`).
+@budget(max_heap_allocs: 0)
+pub fn fluid_own_height(e: BlockCacheEntry, fluid_bit: u16) -> f32 {
+    if (e.flags & fluid_bit) == 0u16 || e.fluid_amount == 0u8 {
+        0.0f32
+    } else {
+        e.fluid_amount.to_f32() / 9.0f32
+    }
+}
+
+/// Computes `FlowingFluid.getHeight` (`1.0` if same fluid directly above, else `amount / 9.0`).
+pub fn compute_fluid_height_live(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    cur: BlockCacheEntry,
+    fluid_bit: u16,
+) -> f64 needs { marrow.WorldRead, marrow.Data } {
+    if (cur.flags & fluid_bit) == 0u16 {
+        return 0.0f64
+    }
+    let above_id: u32 = marrow.WorldRead.get_block(dim, bx, by + 1i32, bz)
+    if above_id != 0u32 && above_id != marrow.BLOCK_UNLOADED {
+        let above: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, above_id)
+        if (above.flags & fluid_bit) != 0u16 {
+            return 1.0f64
+        }
+    }
+    fluid_own_height(cur, fluid_bit).to_f64()
+}
+
+/// Computes normalized horizontal `(flow_x, flow_z)` matching vanilla `FlowingFluid.getFlow`
+/// for non-source water (`FluidTags.WATER`).
+pub fn compute_water_flow_live(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    dim: i32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    cur: BlockCacheEntry,
+) -> (f64, f64) needs { marrow.WorldRead, marrow.Data } {
+    let own_h: f32 = fluid_own_height(cur, BC_WATER)
+    let fx: f64 = 0.0f64
+    let fz: f64 = 0.0f64
+    let dxs: [i32; 4] = [0i32, 0i32, -1i32, 1i32]
+    let dzs: [i32; 4] = [-1i32, 1i32, 0i32, 0i32]
+    let d: u64 = 0u64
+    while d < 4u64 {
+        let nx: i32 = bx + dxs[d]
+        let nz: i32 = bz + dzs[d]
+        let nid: u32 = marrow.WorldRead.get_block(dim, nx, by, nz)
+        let ne: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, nid)
+        // `affectsFlow`: empty fluid or same fluid (water).
+        let is_empty_fluid: bool = (ne.flags & (BC_WATER | BC_LAVA | BC_FLUID_ANY)) == 0u16
+        let is_water: bool = (ne.flags & BC_WATER) != 0u16
+        if is_empty_fluid || is_water {
+            let nh: f32 = fluid_own_height(ne, BC_WATER)
+            let diff: f32 = 0.0f32
+            if nh == 0.0f32 {
+                if (ne.flags & BC_BLOCKS_FLUID_FLOW) == 0u16 {
+                    let bid: u32 = marrow.WorldRead.get_block(dim, nx, by - 1i32, nz)
+                    let be: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, bid)
+                    let bh: f32 = fluid_own_height(be, BC_WATER)
+                    if bh > 0.0f32 {
+                        diff = own_h - (bh - 0.8888889f32)
+                    }
+                }
+            } else {
+                diff = own_h - nh
+            }
+            if diff != 0.0f32 {
+                fx += (dxs[d].to_f32() * diff).to_f64()
+                fz += (dzs[d].to_f32() * diff).to_f64()
+            }
+        }
+        d += 1u64
+    }
+    let len_sq: f64 = fx * fx + fz * fz
+    if len_sq < 1.0e-8f64 || !std.f64.is_finite(len_sq) {
+        (0.0f64, 0.0f64)
+    } else {
+        let inv: f64 = 1.0f64 / std.f64.sqrt(len_sq)
+        (fx * inv, fz * inv)
+    }
+}
+
+/// Pure 1-axis swept AABB clip helper matching vanilla `Shapes.collide` (epsilon `1e-7`).
+@budget(max_heap_allocs: 0)
+pub fn clip_axis(
+    a_min: f64,
+    a_max: f64,
+    b_min: f64,
+    b_max: f64,
+    delta: f64,
+) -> f64 {
+    let eps: f64 = 1.0e-7f64
+    if delta > 0.0f64 && a_max <= b_min + eps {
+        let d: f64 = b_min - a_max
+        if d < delta { d } else { delta }
+    } else if delta < 0.0f64 && a_min >= b_max - eps {
+        let d: f64 = b_max - a_min
+        if d > delta { d } else { delta }
+    } else {
+        delta
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn overlaps_1d(a_min: f64, a_max: f64, b_min: f64, b_max: f64) -> bool {
+    let eps: f64 = 1.0e-7f64
+    a_max > b_min + eps && a_min < b_max - eps
+}
+
+priv fn collide_single_axis(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    dim: i32,
+    axis: u8,
+    min_x: f64, min_y: f64, min_z: f64,
+    max_x: f64, max_y: f64, max_z: f64,
+    delta_in: f64,
+) -> f64 needs { marrow.WorldRead, marrow.Data } {
+    let delta: f64 = delta_in
+    if abs_f64(delta) < 1.0e-7f64 {
+        return 0.0f64
+    }
+    let sx0: f64 = if axis == 0u8 && delta < 0.0f64 { min_x + delta } else { min_x }
+    let sx1: f64 = if axis == 0u8 && delta > 0.0f64 { max_x + delta } else { max_x }
+    let sy0: f64 = if axis == 1u8 && delta < 0.0f64 { min_y + delta } else { min_y }
+    let sy1: f64 = if axis == 1u8 && delta > 0.0f64 { max_y + delta } else { max_y }
+    let sz0: f64 = if axis == 2u8 && delta < 0.0f64 { min_z + delta } else { min_z }
+    let sz1: f64 = if axis == 2u8 && delta > 0.0f64 { max_z + delta } else { max_z }
+
+    let x0: i32 = floor_i32(sx0 - 1.0e-7f64)
+    let x1: i32 = floor_i32(sx1 + 1.0e-7f64)
+    let y0: i32 = floor_i32(sy0 - 1.0e-7f64) - 1i32 // catch 1.5-tall fences/walls below
+    let y1: i32 = floor_i32(sy1 + 1.0e-7f64)
+    let z0: i32 = floor_i32(sz0 - 1.0e-7f64)
+    let z1: i32 = floor_i32(sz1 + 1.0e-7f64)
+
+    // Guard against pathological huge displacement.
+    if (x1 - x0) > 4i32 || (y1 - y0) > 5i32 || (z1 - z0) > 4i32 {
+        return delta
+    }
+
+    let extra_boxes: [f32; 48] = [0.0f32; 48]
+    let by: i32 = y0
+    while by <= y1 {
+        let bz: i32 = z0
+        while bz <= z1 {
+            let bx: i32 = x0
+            while bx <= x1 {
+                let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+                if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                    let e: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, sid)
+                    if e.box_count == 1u32 {
+                        let bmin_x: f64 = bx.to_f64() + e.box0[0u64].to_f64()
+                        let bmin_y: f64 = by.to_f64() + e.box0[1u64].to_f64()
+                        let bmin_z: f64 = bz.to_f64() + e.box0[2u64].to_f64()
+                        let bmax_x: f64 = bx.to_f64() + e.box0[3u64].to_f64()
+                        let bmax_y: f64 = by.to_f64() + e.box0[4u64].to_f64()
+                        let bmax_z: f64 = bz.to_f64() + e.box0[5u64].to_f64()
+                        if axis == 1u8 {
+                            if overlaps_1d(min_x, max_x, bmin_x, bmax_x) && overlaps_1d(min_z, max_z, bmin_z, bmax_z) {
+                                delta = clip_axis(min_y, max_y, bmin_y, bmax_y, delta)
+                            }
+                        } else if axis == 0u8 {
+                            if overlaps_1d(min_y, max_y, bmin_y, bmax_y) && overlaps_1d(min_z, max_z, bmin_z, bmax_z) {
+                                delta = clip_axis(min_x, max_x, bmin_x, bmax_x, delta)
+                            }
+                        } else {
+                            if overlaps_1d(min_x, max_x, bmin_x, bmax_x) && overlaps_1d(min_y, max_y, bmin_y, bmax_y) {
+                                delta = clip_axis(min_z, max_z, bmin_z, bmax_z, delta)
+                            }
+                        }
+                    } else if e.box_count > 1u32 {
+                        let want: u32 = if e.box_count > 8u32 { 8u32 } else { e.box_count }
+                        let got: u32 = marrow.WorldRead.block_boxes(e.first_box, mut extra_boxes[0u64..(want.to_u64() * 6u64)])
+                        let bi: u64 = 0u64
+                        while bi < got.to_u64() {
+                            let o: u64 = bi * 6u64
+                            let bmin_x: f64 = bx.to_f64() + extra_boxes[o].to_f64()
+                            let bmin_y: f64 = by.to_f64() + extra_boxes[o + 1u64].to_f64()
+                            let bmin_z: f64 = bz.to_f64() + extra_boxes[o + 2u64].to_f64()
+                            let bmax_x: f64 = bx.to_f64() + extra_boxes[o + 3u64].to_f64()
+                            let bmax_y: f64 = by.to_f64() + extra_boxes[o + 4u64].to_f64()
+                            let bmax_z: f64 = bz.to_f64() + extra_boxes[o + 5u64].to_f64()
+                            if axis == 1u8 {
+                                if overlaps_1d(min_x, max_x, bmin_x, bmax_x) && overlaps_1d(min_z, max_z, bmin_z, bmax_z) {
+                                    delta = clip_axis(min_y, max_y, bmin_y, bmax_y, delta)
+                                }
+                            } else if axis == 0u8 {
+                                if overlaps_1d(min_y, max_y, bmin_y, bmax_y) && overlaps_1d(min_z, max_z, bmin_z, bmax_z) {
+                                    delta = clip_axis(min_x, max_x, bmin_x, bmax_x, delta)
+                                }
+                            } else {
+                                if overlaps_1d(min_x, max_x, bmin_x, bmax_x) && overlaps_1d(min_y, max_y, bmin_y, bmax_y) {
+                                    delta = clip_axis(min_z, max_z, bmin_z, bmax_z, delta)
+                                }
+                            }
+                            bi += 1u64
+                        }
+                    }
+                    if abs_f64(delta) < 1.0e-7f64 {
+                        return 0.0f64
+                    }
+                }
+                bx += 1i32
+            }
+            bz += 1i32
+        }
+        by += 1i32
+    }
+    delta
+}
+
+/// Sweeps a particle's `0.2 x 0.2 x 0.2` AABB (`[x-0.1, y, z-0.1]..[x+0.1, y+0.2, z+0.1]`)
+/// by `(dx, dy, dz)` using vanilla `Entity.collideWithShapes` axis order (Y, then X/Z by magnitude).
+pub fn collide_particle_aabb_live(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    dim: i32,
+    x: f64, y: f64, z: f64,
+    dx_in: f64, dy_in: f64, dz_in: f64,
+) -> (f64, f64, f64) needs { marrow.WorldRead, marrow.Data } {
+    let min_x: f64 = x - 0.1f64
+    let max_x: f64 = x + 0.1f64
+    let min_y: f64 = y
+    let max_y: f64 = y + 0.2f64
+    let min_z: f64 = z - 0.1f64
+    let max_z: f64 = z + 0.1f64
+
+    let dx: f64 = dx_in
+    let dy: f64 = dy_in
+    let dz: f64 = dz_in
+
+    if dy != 0.0f64 {
+        dy = collide_single_axis(mut cache, kh, cfg, spawners, tags_ready, dim, 1u8, min_x, min_y, min_z, max_x, max_y, max_z, dy)
+        min_y += dy
+        max_y += dy
+    }
+    let z_first: bool = abs_f64(dx) < abs_f64(dz)
+    if z_first && dz != 0.0f64 {
+        dz = collide_single_axis(mut cache, kh, cfg, spawners, tags_ready, dim, 2u8, min_x, min_y, min_z, max_x, max_y, max_z, dz)
+        min_z += dz
+        max_z += dz
+    }
+    if dx != 0.0f64 {
+        dx = collide_single_axis(mut cache, kh, cfg, spawners, tags_ready, dim, 0u8, min_x, min_y, min_z, max_x, max_y, max_z, dx)
+        min_x += dx
+        max_x += dx
+    }
+    if !z_first && dz != 0.0f64 {
+        dz = collide_single_axis(mut cache, kh, cfg, spawners, tags_ready, dim, 2u8, min_x, min_y, min_z, max_x, max_y, max_z, dz)
+    }
+    (dx, dy, dz)
+}
+
+/// Exact upstream `LeafUtil.hasRoomForLeafParticle`:
+///   1. Never spawn if `pos.below()` is a leaf block (even if non-colliding).
+///   2. Check `AABB(x - 0.1, y - minimumFreeSpaceBelow * 0.5, z - 0.1, x + 0.1, y, z + 0.1)`
+///      for any intersecting block collision box.
+pub fn has_room_for_leaf_live(
+    mut cache: BlockStateCache,
+    kh: KnownHashes,
+    cfg: Config,
+    spawners: [LeafSpawnerSpec],
+    tags_ready: bool,
+    dim: i32,
+    pos_x: i32, pos_y: i32, pos_z: i32,
+    x: f64, y: f64, z: f64,
+) -> bool needs { marrow.WorldRead, marrow.Data } {
+    let below_id: u32 = marrow.WorldRead.get_block(dim, pos_x, pos_y - 1i32, pos_z)
+    if below_id == marrow.BLOCK_UNLOADED {
+        return false
+    }
+    if below_id != 0u32 {
+        let be: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, below_id)
+        if (be.flags & BC_IS_LEAF) != 0u16 {
+            return false
+        }
+    }
+
+    let min_x: f64 = x - 0.1f64
+    let max_x: f64 = x + 0.1f64
+    let min_y: f64 = y - cfg.minimum_free_space_below.to_f64() * 0.5f64
+    let max_y: f64 = y
+    let min_z: f64 = z - 0.1f64
+    let max_z: f64 = z + 0.1f64
+
+    let x0: i32 = floor_i32(min_x)
+    let x1: i32 = floor_i32(max_x)
+    let y0: i32 = floor_i32(min_y) - 1i32
+    let y1: i32 = floor_i32(max_y - 1.0e-6f64)
+    let z0: i32 = floor_i32(min_z)
+    let z1: i32 = floor_i32(max_z)
+
+    let extra_boxes: [f32; 48] = [0.0f32; 48]
+    let by: i32 = y0
+    while by <= y1 {
+        let bz: i32 = z0
+        while bz <= z1 {
+            let bx: i32 = x0
+            while bx <= x1 {
+                let sid: u32 = marrow.WorldRead.get_block(dim, bx, by, bz)
+                if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                    let e: BlockCacheEntry = classify_block_state(mut cache, kh, cfg, spawners, tags_ready, sid)
+                    if e.box_count == 1u32 {
+                        if overlaps_1d(min_x, max_x, bx.to_f64() + e.box0[0u64].to_f64(), bx.to_f64() + e.box0[3u64].to_f64())
+                            && overlaps_1d(min_y, max_y, by.to_f64() + e.box0[1u64].to_f64(), by.to_f64() + e.box0[4u64].to_f64())
+                            && overlaps_1d(min_z, max_z, bz.to_f64() + e.box0[2u64].to_f64(), bz.to_f64() + e.box0[5u64].to_f64())
+                        {
+                            return false
+                        }
+                    } else if e.box_count > 1u32 {
+                        let want: u32 = if e.box_count > 8u32 { 8u32 } else { e.box_count }
+                        let got: u32 = marrow.WorldRead.block_boxes(e.first_box, mut extra_boxes[0u64..(want.to_u64() * 6u64)])
+                        let bi: u64 = 0u64
+                        while bi < got.to_u64() {
+                            let o: u64 = bi * 6u64
+                            if overlaps_1d(min_x, max_x, bx.to_f64() + extra_boxes[o].to_f64(), bx.to_f64() + extra_boxes[o + 3u64].to_f64())
+                                && overlaps_1d(min_y, max_y, by.to_f64() + extra_boxes[o + 1u64].to_f64(), by.to_f64() + extra_boxes[o + 4u64].to_f64())
+                                && overlaps_1d(min_z, max_z, bz.to_f64() + extra_boxes[o + 2u64].to_f64(), bz.to_f64() + extra_boxes[o + 5u64].to_f64())
+                            {
+                                return false
+                            }
+                            bi += 1u64
+                        }
+                    }
+                }
+                bx += 1i32
+            }
+            bz += 1i32
+        }
+        by += 1i32
+    }
+    true
+}
+
+/// Reads all `"ns:path"` lines from `marrow.Data.registry_ids(reg_hash)` in exact registry order.
+pub fn read_registry_id_lines(reg_hash: u64) -> Option<Vec<str>> needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.registry_ids(reg_hash, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_REGISTRY_BYTES {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(reg_hash, mut buf)
+    if got <= 0i64 || got.to_u64() > buf.len() {
+        return .None
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..got.to_u64()])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let raw_lines: Vec<str> = text.lines()
+    let out: Vec<str> = Vec.with_capacity<str>(raw_lines.len())
+    let i: u64 = 0u64
+    while i < raw_lines.len() {
+        let t: str = raw_lines[i].trim()
+        if t.len() > 0u64 {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    .Some(move out)
+}
+
+/// Auto-populates `cfg.leaf_settings` with every registered block in `#minecraft:leaves`
+/// (plus any vanilla leaf block), matching upstream `ClientPlayNetworkHandlerMixin.loadRegisteredLeafBlocks`.
+/// Returns the number of newly added entries.
+pub fn sync_registered_leaves(mut cfg: Config, kh: KnownHashes, use_block_tags: bool) -> u32 needs { marrow.Data } {
+    let added: u32 = 0u32
+    let .Some(ids) = read_registry_id_lines(kh.reg_block) else {
+        return 0u32
+    }
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: str = ids[i].clone()
+        let is_leaf: bool = is_vanilla_leaf_id(id)
+            || (use_block_tags && marrow.Data.tag_has(kh.tag_leaves, resource.key_from_bits(prim.id_hash_full(id))))
+        if is_leaf {
+            let before: u64 = cfg.leaf_settings.len()
+            let _idx: Option<u64> = cfg.ensure_leaf_entry(id)
+            if cfg.leaf_settings.len() > before {
+                added += 1u32
+            }
+        }
+        i += 1u64
+    }
+    added
+}
+
+/// Resolves the canonical `xxh64("ns:path", 0)` hash of the active dimension `dim`
+/// using `WorldIdentity.dim_key_hash`, `WorldRead.dimension_name`, and vanilla ID fallbacks.
+pub fn resolve_dimension_hash(kh: KnownHashes, wid: marrow.WorldIdentity, dim: i32) -> u64 needs { marrow.WorldRead } {
+    if wid.dim_key_hash != 0u64 && wid.dim == dim {
+        return wid.dim_key_hash
+    }
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.dimension_name(dim, mut buf)
+    if n > 0i64 && n <= 128i64 {
+        let name_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if name_opt is .Some(name) {
+            let norm: str = normalize_identifier(name)
+            if norm.len() > 0u64 {
+                return prim.id_hash_full(norm)
+            }
+        }
+    }
+    if dim == -1i32 {
+        kh.dim_the_nether
+    } else if dim == 1i32 {
+        kh.dim_the_end
+    } else if dim == 0i32 {
+        kh.dim_overworld
+    } else {
+        0u64
+    }
+}

@@ -1,0 +1,178 @@
+namespace fallingleaves
+
+// Runtime-anchored mod state using SDK v3 `marrow.StateLease` over an 8-byte
+// `std.Box<LiveState>` wrapper so hook stack frames stay well under the
+// 128 KiB Windows JVM render-thread budget.
+
+/// Complete mutable runtime state for Falling Leaves (heap-allocated inside `StateAnchor`).
+pub struct LiveState {
+    /// Active client configuration (loaded from `config/fallingleaves.bcfg`).
+    pub config: Config
+    /// `true` once `config` has been loaded from `marrow.Save`.
+    pub config_loaded: bool
+    /// Compiled `leafSpawners` blockstate predicates.
+    pub spawners: Vec<LeafSpawnerSpec>
+    /// Compiled `windlessDimensions` `xxh64` hashes.
+    pub windless_hashes: Vec<u64>
+    /// Precomputed `xxh64` hashes for vanilla IDs, tags, registries, and particles.
+    pub known: KnownHashes
+    /// Direct-mapped cache of classified `block_state_id`s.
+    pub block_cache: BlockStateCache
+    /// Direct-mapped cache of `WorldRead.block_appearance` (`TextureCache`).
+    pub app_cache: AppearanceCache
+    /// Cache of `BiomeTint` records and `VillagerType.SNOW` membership.
+    pub biome_cache: BiomeCache
+    /// `true` once vanilla `MTAG` `#minecraft:leaves` has been observed.
+    pub tags_ready: bool
+    /// `true` once `sync_registered_leaves` has run with tags in this world.
+    pub leaves_synced: bool
+    /// Last observed `Data.data_revision()` (for `/reload` tag refresh).
+    pub last_data_rev: u64
+    /// Smooth evolving wind model (upstream `Wind`).
+    pub wind: Wind
+    /// Active season (`None` in upstream `2.0.9`; kept for `fall`/`winter` factor parity).
+    pub current_season: Option<Season>
+    /// Pre-allocated client-side `FallingLeafParticle` pool and VFX staging buffers.
+    pub pool: ParticlePool
+    /// Dynamic 256x256 particle sprite atlas metadata.
+    pub atlas: SpriteAtlas
+    /// Uploaded GPU texture handle for `atlas` (`0` until uploaded).
+    pub atlas_tex_id: u32
+    /// `true` when `atlas` needs to be (re)built from `DATA_DOMAIN_CLIENT` and uploaded.
+    pub atlas_dirty: bool
+    /// `true` if `texture_upload_rgba8` failed for the current epoch.
+    pub atlas_upload_failed: bool
+    /// Deterministic PRNG for `animateTick` sampling and particle spawns.
+    pub rng: JavaRandom
+    /// `true` while the local player is in a loaded client world.
+    pub in_world: bool
+    /// Last active numeric dimension ID.
+    pub last_dim: i32
+    /// Last observed `WorldIdentity.dim_epoch` (detects `Minecraft.setLevel`).
+    pub last_dim_epoch: u64
+    /// Last observed `WorldIdentity.world_epoch`.
+    pub last_world_epoch: u64
+    /// Cached `xxh64` of the active dimension identifier.
+    pub active_dim_hash: u64
+    /// Cached `ui.mc_pause_screen` host flag (exact `Minecraft.isPaused()` awaits `GAP-VIS-01`).
+    pub pause_screen_open: bool
+    /// Cached `ui.high_contrast` host flag.
+    pub high_contrast: bool
+    /// Cached `LightEnv` refreshed on each client tick.
+    pub light_env: LightEnv
+    /// Cached `ParticleStatus` (defaults to `.All` until `CLIENT_OPT_PARTICLES` in `GAP-VIS-01`).
+    pub particle_status: ParticleStatus
+    /// Monotonic client tick counter in the current world.
+    pub world_ticks: u64
+    /// Session-only in-game config screen state (never persisted).
+    pub config_screen: ConfigScreenState
+}
+
+/// 8-byte `std.hot` anchor holding a heap-boxed `LiveState`.
+pub struct StateAnchor {
+    /// Heap-allocated `LiveState`.
+    pub inner: std.Box<LiveState>
+}
+
+/// Allocates a fresh `LiveState` with upstream `2.0.9` defaults and pre-sized pools.
+pub fn LiveState.new() -> LiveState {
+    let cfg: Config = Config.defaults()
+    let sp: Vec<LeafSpawnerSpec> = compile_leaf_spawners(cfg.leaf_spawners.view_of())
+    let wh: Vec<u64> = compile_dim_hashes(cfg.windless_dimensions.view_of())
+    LiveState {
+        config: move cfg
+        config_loaded: false
+        spawners: move sp
+        windless_hashes: move wh
+        known: KnownHashes.new()
+        block_cache: BlockStateCache.new()
+        app_cache: AppearanceCache.new()
+        biome_cache: BiomeCache.new()
+        tags_ready: false
+        leaves_synced: false
+        last_data_rev: 0u64
+        wind: Wind.from_seed(0x4641_4C4C_5749_4E44u64)
+        current_season: .None
+        pool: ParticlePool.new()
+        atlas: SpriteAtlas.builtin()
+        atlas_tex_id: 0u32
+        atlas_dirty: true
+        atlas_upload_failed: false
+        rng: JavaRandom.from_seed(0x4641_4C4C_4C45_4146u64)
+        in_world: false
+        last_dim: 0i32
+        last_dim_epoch: 0u64
+        last_world_epoch: 0u64
+        active_dim_hash: 0u64
+        pause_screen_open: false
+        high_contrast: false
+        light_env: LightEnv { dim: 0i32, sky_factor: 1.0f32 }
+        particle_status: .All
+        world_ticks: 0u64
+        config_screen: ConfigScreenState.new()
+    }
+}
+
+/// Applies a sanitized `Config`, recompiles `leafSpawners` and `windlessDimensions`,
+/// invalidates `block_cache`, and optionally resets `Wind` (matching upstream's save listener).
+pub fn LiveState.apply_config(mut st: LiveState, move cfg: Config, reset_wind: bool) {
+    let clean: Config = sanitize_config(cfg)
+    st.spawners = compile_leaf_spawners(clean.leaf_spawners.view_of())
+    st.windless_hashes = compile_dim_hashes(clean.windless_dimensions.view_of())
+    st.config = move clean
+    st.config_loaded = true
+    st.block_cache.invalidate()
+    if reset_wind {
+        st.wind.reset()
+    }
+}
+
+/// Clears per-world transient state on disconnect or world swap (keeps `config` and GPU atlas).
+pub fn LiveState.reset_world(mut st: LiveState, close_ui: bool) {
+    st.pool.clear()
+    st.block_cache.invalidate()
+    st.biome_cache.reset()
+    st.tags_ready = false
+    st.leaves_synced = false
+    st.last_data_rev = 0u64
+    st.in_world = false
+    st.last_dim = 0i32
+    st.last_dim_epoch = 0u64
+    st.last_world_epoch = 0u64
+    st.active_dim_hash = 0u64
+    st.world_ticks = 0u64
+    st.wind.reset()
+    if close_ui {
+        st.config_screen.reset()
+    }
+}
+
+/// Creates a new `StateAnchor` boxing a fresh `LiveState`.
+pub fn StateAnchor.new() -> StateAnchor {
+    StateAnchor { inner: std.Box.new<LiveState>(LiveState.new()) }
+}
+
+/// Claims the calling mod's `StateAnchor`, initializing it lazily if missing.
+pub fn claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    marrow.state_claim<StateAnchor>(|| StateAnchor.new())
+}
+
+/// Attempts to claim an already-initialized `StateAnchor` without allocating.
+pub fn try_claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    match marrow.state_try_claim<StateAnchor>() {
+        .Ready { lease } => .Some(move lease),
+        .Missing => .None,
+        .Busy => .None,
+    }
+}
+
+/// Releases a previously claimed `StateAnchor` lease.
+@budget(max_heap_allocs: 0)
+pub fn release_state(move lease: marrow.StateLease<StateAnchor>) {
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Drops the anchored `StateAnchor` and clears the mod's state slot handle.
+pub fn drop_state() needs { marrow.Core } {
+    marrow.state_drop<StateAnchor>()
+}

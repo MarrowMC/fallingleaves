@@ -1,0 +1,110 @@
+// Unofficial Marrow port of Fourmisain/fallingleaves (MIT, v2.0.9).
+// Not made by, endorsed by, or affiliated with Fourmisain, BrekiTomasson, or RandomMcSomethin.
+Mod {
+    id: "fallingleaves"
+    name: "Falling Leaves (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Client
+    sdk: "^0.3.7"
+    mc: ["26.4.1"]
+    license: "MIT"
+    description: "Adds configurable, wind-driven falling leaf, conifer needle, cherry petal, and snowflake particles to leaf blocks. Unofficial Marrow port of Fourmisain/fallingleaves (v2.0.9)."
+    icon: "assets/fallingleaves/icon.png"
+    repo: "https://github.com/MarrowMC/fallingleaves"
+    homepage: "https://github.com/MarrowMC/fallingleaves"
+    issues: "https://github.com/MarrowMC/fallingleaves/issues"
+    authors: ["MarrowMC", "Fourmisain (upstream)", "BrekiTomasson (upstream)", "RandomMcSomethin (upstream)"]
+    contributors: [
+        Credit { name: "MarrowMC (unofficial port)", role: "Author", homepage: "https://github.com/MarrowMC/fallingleaves" },
+        Credit { name: "Fourmisain (upstream)", role: "Author", homepage: "https://github.com/Fourmisain/fallingleaves" },
+        Credit { name: "BrekiTomasson (upstream)", role: "Author" },
+        Credit { name: "RandomMcSomethin (upstream)", role: "Author" }
+    ]
+    links: [
+        Link { key: "modmenu.modrinth", url: "https://modrinth.com/mod/fallingleaves" },
+        Link { key: "modmenu.curseforge", url: "https://www.curseforge.com/minecraft/mc-mods/falling-leaves-fabric" }
+    ]
+    has_config_screen: true
+    update_checker: true
+    namespaces: ["fallingleaves"]
+    caps: [.Render, .WorldRead, .Input, .Hud, .Assets, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ClientTick,
+        .WorldRenderInstanced,
+        .Hud2d,
+        .ConfigReload,
+        .ClientCommand,
+        .ScreenLifecycle
+    ]
+    commands: [
+        Command {
+            name: "fallingleaves"
+            side: .Client
+            executable: true
+            children: [
+                "config",
+                "reload",
+                "reset",
+                "status",
+                "colors",
+                Literal {
+                    name: "toggle"
+                    children: [
+                        Arg {
+                            name: "option"
+                            kind: .Word
+                            executable: true
+                            suggestions: ["enabled", "wind", "vanilla", "vanillaTextures", "playerPlaced", "blockHit", "debug"]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "set"
+                    children: [
+                        Arg {
+                            name: "option"
+                            kind: .Word
+                            suggestions: ["leafSize", "leafLifespan", "leafSpawnRate", "coniferLeafSpawnRate", "snowflakeSpawnRate", "minimumFreeSpaceBelow", "startingSpawnRadius", "maxDecayLeaves"]
+                            children: [
+                                Arg { name: "value", kind: .Int, min: 0, max: 600, executable: true }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "leaf"
+                    children: [
+                        Arg {
+                            name: "block"
+                            kind: .Ident
+                            children: [
+                                Arg {
+                                    name: "impl"
+                                    kind: .Word
+                                    executable: true
+                                    suggestions: ["vanilla", "regular", "conifer", "cherry"]
+                                }
+                            ]
+                        }
+                    ]
+                },
+                Literal {
+                    name: "spawner"
+                    children: [
+                        Literal {
+                            name: "add"
+                            children: [Arg { name: "state", kind: .Greedy, executable: true }]
+                        },
+                        Literal {
+                            name: "remove"
+                            children: [Arg { name: "state", kind: .Greedy, executable: true }]
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+    deps: []
+}
